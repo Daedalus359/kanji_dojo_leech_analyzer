@@ -237,6 +237,20 @@ def plot(
         label="Backtest estimates (all cards, all T)",
     )
 
+    median_intervals = (
+        df.groupby("age_days")["estimate"]
+        .median()
+        .reset_index(name="median_interval")
+    )
+    ax.plot(
+        median_intervals["age_days"],
+        median_intervals["median_interval"],
+        color="red",
+        linewidth=2.5,
+        zorder=6,
+        label="Median current interval",
+    )
+
     palette = plt.get_cmap("tab10")
     for index, (q, quantiles) in enumerate(quantiles_by_level.items()):
         quantiles = quantiles[quantiles["age_days"] >= FIT_MIN_AGE_DAYS]
