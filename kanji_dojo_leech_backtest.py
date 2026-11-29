@@ -25,6 +25,7 @@ DECAY = 0.90                 # weight = DECAY ** (reviews ago - 1); most recent 
 PASS_MIN_GRADE = 2           # grades 1-4; 1 = Again (fail), 2-4 = successful
 MIN_PRIOR_GAPS = 3           # minimum successful gaps required before an estimate is made
 MIN_GAP_DAYS = 1.0           # minimum interval (days) counted as a data point
+HALF_DAY_DAYS = 0.5          # intervals over 12h are treated as exactly one day
 TIMESTAMP_TO_MS = 1          # multiplier to convert timestamps to ms (1 if ms, 1000 if seconds)
 MS_PER_DAY = 86_400_000
 MIN_BIN_COUNT = 10           # minimum backtest points at an age required for curve fitting
@@ -73,6 +74,15 @@ def qualifying_reviews(grades: np.ndarray) -> np.ndarray:
     return qual
 
 
+def normalize_interval_days(raw_days: float) -> float:
+    """Treat every interval strictly over 12h as exactly one day; retain longer intervals."""
+    if not np.isfinite(raw_days):
+        return float(raw_days)
+    if raw_days > HALF_DAY_DAYS:
+        return max(1.0, float(raw_days))
+    return float(raw_days)
+
+
 def backtest_card(
     ts_ms: np.ndarray,
     grades: np.ndarray,
@@ -84,8 +94,8 @@ def backtest_card(
     MIN_GAP_DAYS. For origin T, only intervals with B < T are used.
     Returns (age_days, estimate_days, next_interval_days) triples, where age
     is elapsed time since the second qualifying review, rounded to the nearest day.
-    The interval distribution value is the interval immediately following T,
-    included only when T is graded 3 or 4 and a subsequent review exists.
+    The interval distribution value is the normalized interval immediately
+    following T, included only when T is graded 3 or 4 and a later review exists.
     """
     qual = qualifying_reviews(grades)
     q_idx = np.flatnonzero(qual)
@@ -93,31 +103,42 @@ def backtest_card(
         return []
     s_start = int(q_idx[1])
 
-    gaps = np.diff(ts_ms) / MS_PER_DAY        # gaps[a] = time from review a to a+1
+    raw_gaps = np.diff(ts_ms) / MS_PER_DAY
+    gaps = np.array([normalize_interval_days(gap) for gap in raw_gaps], dtype=float)
+
+    # Intervals used for estimates retain the previous minimum-gap eligibility rule.
     interval_ok = qual[:-1] & (gaps >= MIN_GAP_DAYS)
-    ends = np.flatnonzero(interval_ok) + 1    # B index of each kept interval
+    ends = np.flatnonzero(interval_ok) + 1
     vals_all = gaps[ends - 1]
 
     out = []
     for T in q_idx[1:]:
+        next_interval = np.nan
+        if grades[T] in (3, 4) and T < len(gaps):
+            raw_next_interval = float(raw_gaps[T])
+            if not np.isfinite(raw_next_interval):
+                raise ValueError(
+                    f"Grade {grades[T]} review has a non-finite following interval: "
+                    f"card key={card_key}, review index={T}, "
+                    f"interval={raw_next_interval!r} days."
+                )
+            next_interval = normalize_interval_days(raw_next_interval)
+            if next_interval < MIN_GAP_DAYS:
+                raise ValueError(
+                    f"Grade {grades[T]} review has an invalid following interval: "
+                    f"card key={card_key}, review index={T}, "
+                    f"raw interval={raw_next_interval:.6g} days, "
+                    f"normalized interval={next_interval:.6g} days; expected at least "
+                    f"{MIN_GAP_DAYS:g} day. Check timestamps and interval semantics."
+                )
+
         mask = ends < T
         if mask.sum() < MIN_PRIOR_GAPS:
             continue
         ends_t = ends[mask]
-        weights = DECAY ** (T - ends_t - 1)   # reviews ago: review T-1 -> weight 1.0
+        weights = DECAY ** (T - ends_t - 1)
         est = weighted_percentile(vals_all[mask], weights, ESTIMATE_PERCENTILE)
         age_days = int(np.floor((ts_ms[T] - ts_ms[s_start]) / MS_PER_DAY + 0.5))
-
-        next_interval = np.nan
-        if grades[T] in (3, 4) and T < len(gaps):
-            next_interval = float(gaps[T])
-            if not np.isfinite(next_interval) or next_interval < MIN_GAP_DAYS:
-                raise ValueError(
-                    f"Grade {grades[T]} review has an invalid following interval: "
-                    f"card key={card_key}, review index={T}, "
-                    f"interval={next_interval:.6g} days; expected at least "
-                    f"{MIN_GAP_DAYS:g} day. Check timestamps and interval semantics."
-                )
         out.append((age_days, est, next_interval))
     return out
 
@@ -181,7 +202,6 @@ def fit_models(points: pd.DataFrame) -> dict[str, dict]:
     for name, (func, p0) in MODELS.items():
         try:
             if name == "log_then_linear":
-                # c is the breakpoint age; constrain it to the observed age range.
                 lower = [-np.inf, -np.inf, float(x.min()), -np.inf]
                 upper = [np.inf, np.inf, float(x.max()), np.inf]
                 params, cov = curve_fit(
@@ -270,7 +290,6 @@ def add_striped_curve(ax, xs: np.ndarray, ys: np.ndarray, color: str, label: str
     segments = np.stack((points[:-1], points[1:]), axis=1)
     colors = ["red" if i % 2 == 0 else color for i in range(len(segments))]
     ax.add_collection(LineCollection(segments, colors=colors, linewidths=2.5, zorder=4))
-    # Dashed red proxy indicates the alternating red/quantile-color curve in the legend.
     ax.plot([], [], color="red", lw=2.5, linestyle="--", label=label)
 
 
@@ -282,7 +301,6 @@ def plot(
     interval_fits: dict[float, dict[str, dict]],
 ) -> None:
     df = df[df["age_days"] >= FIT_MIN_AGE_DAYS]
-
     fig, ax = plt.subplots(figsize=(12, 7))
     ax.scatter(
         df["age_days"], df["estimate"], s=4, alpha=0.16, color="grey",
@@ -317,16 +335,9 @@ def plot(
         if valid and not fit_points.empty:
             best_name = min(valid, key=lambda name: valid[name]["aic"])
             best = valid[best_name]
-            xs = np.linspace(
-                float(fit_points["age_days"].min()),
-                float(fit_points["age_days"].max()),
-                400,
-            )
-            ax.plot(
-                xs, best["func"](xs, *best["params"]),
-                color=color, lw=2.5,
-                label=f"Best estimate fit to {q:.0%}: {best_name}",
-            )
+            xs = np.linspace(float(fit_points["age_days"].min()), float(fit_points["age_days"].max()), 400)
+            ax.plot(xs, best["func"](xs, *best["params"]), color=color, lw=2.5,
+                    label=f"Best estimate fit to {q:.0%}: {best_name}")
 
         iq = interval_quantiles[q]
         iq = iq[iq["age_days"] >= FIT_MIN_AGE_DAYS]
@@ -338,32 +349,20 @@ def plot(
         if valid_interval and not interval_fit_points.empty:
             best_name = min(valid_interval, key=lambda name: valid_interval[name]["aic"])
             best = valid_interval[best_name]
-            xs = np.linspace(
-                float(interval_fit_points["age_days"].min()),
-                float(interval_fit_points["age_days"].max()),
-                400,
-            )
+            xs = np.linspace(float(interval_fit_points["age_days"].min()), float(interval_fit_points["age_days"].max()), 400)
             ys = best["func"](xs, *best["params"])
-            add_striped_curve(
-                ax, xs, ys, color,
-                f"Best interval fit to {q:.0%}: {best_name} (red/{q:.0%} color)",
-            )
+            add_striped_curve(ax, xs, ys, color,
+                              f"Best interval fit to {q:.0%}: {best_name} (red/{q:.0%} color)")
 
     ax.set_xlim(left=FIT_MIN_AGE_DAYS)
     tick_max = int(np.ceil(df["age_days"].max() / 21.0) * 21)
-    ax.xaxis.set_major_locator(
-        FixedLocator(np.arange(FIT_MIN_AGE_DAYS, tick_max + 1, 21))
-    )
-    ax.xaxis.set_major_formatter(
-        FuncFormatter(lambda value, _: f"{int(value)} days")
-    )
+    ax.xaxis.set_major_locator(FixedLocator(np.arange(FIT_MIN_AGE_DAYS, tick_max + 1, 21)))
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{int(value)} days"))
     ax.set_yscale("symlog", linthresh=Y_LINTHRESH, linscale=1.0)
     ax.set_ylim(bottom=1)
     y_ticks = [1, 2, 3, 5, 7, 10, 15, 20, 30, 40, 50, 70, 100, 150, 300, 500]
     ax.yaxis.set_major_locator(FixedLocator(y_ticks))
-    ax.yaxis.set_major_formatter(
-        FuncFormatter(lambda value, _: "1 day" if value == 1 else f"{value:g} days")
-    )
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: "1 day" if value == 1 else f"{value:g} days"))
     ax.yaxis.set_minor_locator(NullLocator())
     ax.set_xlabel("Days since second successful review")
     ax.set_ylabel("Estimated gap / observed interval (days, symlog scale)")
@@ -371,13 +370,7 @@ def plot(
         f"Decay-weighted {ESTIMATE_PERCENTILE:.0%} gap estimate, "
         f"decay={DECAY}, practice type {PRACTICE_TYPE}"
     )
-    ax.legend(
-        fontsize=8,
-        loc="upper left",
-        bbox_to_anchor=(1.01, 1.0),
-        borderaxespad=0,
-        frameon=True,
-    )
+    ax.legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0, frameon=True)
     fig.subplots_adjust(right=0.68)
     ax.grid(alpha=0.3, which="both")
     fig.tight_layout()
@@ -412,12 +405,8 @@ def main() -> None:
     print(f"Backtest points: {len(bt)}")
 
     quantile_levels = list(dict.fromkeys([FIT_QUANTILE, 0.50, 0.90]))
-    estimate_quantiles = {
-        q: age_quantiles(bt, q, "estimate") for q in quantile_levels
-    }
-    interval_quantiles = {
-        q: age_quantiles(bt, q, "interval") for q in quantile_levels
-    }
+    estimate_quantiles = {q: age_quantiles(bt, q, "estimate") for q in quantile_levels}
+    interval_quantiles = {q: age_quantiles(bt, q, "interval") for q in quantile_levels}
     estimate_fits = fit_all_quantiles(estimate_quantiles)
     interval_fits = fit_all_quantiles(interval_quantiles)
 
