@@ -10,7 +10,6 @@ import sys
 
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection
-from matplotlib.lines import Line2D
 from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
 import numpy as np
 import pandas as pd
@@ -80,8 +79,9 @@ def backtest_card(ts_ms: np.ndarray, grades: np.ndarray) -> list[tuple[int, floa
     qualifying review A to the card's next review B, kept when at least
     MIN_GAP_DAYS. For origin T, only intervals with B < T are used.
     Returns (age_days, estimate_days, current_interval_days) triples, where age
-    is elapsed time since the second qualifying review, rounded to the nearest day;
-    current_interval is the observed gap ending at origin T.
+    is elapsed time since the second qualifying review, rounded to the nearest day.
+    The current interval is retained for distribution analysis only if T's grade
+    is 3 or 4; other origins receive NaN for that field.
     """
     qual = qualifying_reviews(grades)
     q_idx = np.flatnonzero(qual)
@@ -103,7 +103,7 @@ def backtest_card(ts_ms: np.ndarray, grades: np.ndarray) -> list[tuple[int, floa
         weights = DECAY ** (T - ends_t - 1)   # reviews ago: review T-1 -> weight 1.0
         est = weighted_percentile(vals_all[mask], weights, ESTIMATE_PERCENTILE)
         age_days = int(np.floor((ts_ms[T] - ts_ms[s_start]) / MS_PER_DAY + 0.5))
-        current_interval = float(gaps[T - 1])
+        current_interval = float(gaps[T - 1]) if grades[T] in (3, 4) else np.nan
         out.append((age_days, est, current_interval))
     return out
 
@@ -123,10 +123,11 @@ def run_backtest(reviews: pd.DataFrame) -> pd.DataFrame:
 
 
 def age_quantiles(df: pd.DataFrame, q: float, value_col: str) -> pd.DataFrame:
-    """Calculate a quantile for each exact rounded age, without age binning."""
-    g = df.groupby("age_days")[value_col]
+    """Calculate a quantile for each exact rounded age, excluding missing values."""
+    values = df.dropna(subset=[value_col])
+    g = values.groupby("age_days")[value_col]
     return g.agg(
-        q=lambda values: values.quantile(q),
+        q=lambda series: series.quantile(q),
         count="size",
     ).reset_index()
 
@@ -245,7 +246,7 @@ def report(
     interval_fits: dict[float, dict[str, dict]],
 ) -> None:
     report_fit_section("ESTIMATED GAP DISTRIBUTION", estimate_fits)
-    report_fit_section("OBSERVED CURRENT-INTERVAL DISTRIBUTION", interval_fits)
+    report_fit_section("OBSERVED CURRENT-INTERVAL DISTRIBUTION (GRADE 3 OR 4)", interval_fits)
 
 
 def add_striped_curve(ax, xs: np.ndarray, ys: np.ndarray, color: str, label: str) -> None:
@@ -274,7 +275,6 @@ def plot(
     )
 
     palette = plt.get_cmap("tab10")
-    colors_by_quantile = {}
     for index, q in enumerate(estimate_quantiles):
         if q == FIT_QUANTILE:
             color = "black"
@@ -284,7 +284,6 @@ def plot(
             color = "green"
         else:
             color = palette(index % 10)
-        colors_by_quantile[q] = color
 
         eq = estimate_quantiles[q]
         eq = eq[eq["age_days"] >= FIT_MIN_AGE_DAYS]
@@ -316,13 +315,6 @@ def plot(
 
         iq = interval_quantiles[q]
         iq = iq[iq["age_days"] >= FIT_MIN_AGE_DAYS]
-        ax.scatter(
-            iq["age_days"], iq["q"],
-            s=np.clip(iq["count"], 10, 300) / 2,
-            marker="x", color=color, linewidth=1.2, zorder=5,
-            label=f"Current interval per-age {q:.0%} quantile",
-        )
-
         valid_interval = {
             name: result for name, result in interval_fits.get(q, {}).items()
             if "error" not in result
