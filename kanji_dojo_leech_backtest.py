@@ -106,7 +106,6 @@ def backtest_card(
     raw_gaps = np.diff(ts_ms) / MS_PER_DAY
     gaps = np.array([normalize_interval_days(gap) for gap in raw_gaps], dtype=float)
 
-    # Intervals used for estimates retain the previous minimum-gap eligibility rule.
     interval_ok = qual[:-1] & (gaps >= MIN_GAP_DAYS)
     ends = np.flatnonzero(interval_ok) + 1
     vals_all = gaps[ends - 1]
@@ -293,6 +292,35 @@ def add_striped_curve(ax, xs: np.ndarray, ys: np.ndarray, color: str, label: str
     ax.plot([], [], color="red", lw=2.5, linestyle="--", label=label)
 
 
+def add_estimate_fit_curve(
+    ax,
+    xs: np.ndarray,
+    ys: np.ndarray,
+    fit_points: pd.DataFrame,
+    color: str,
+    label: str,
+) -> None:
+    """Draw supported fitted sections solid and low-count extrapolation striped/dashed."""
+    points = np.column_stack((xs, ys))
+    segments = np.stack((points[:-1], points[1:]), axis=1)
+    supported_ages = set(fit_points["age_days"].astype(int))
+    stripe_index_by_age: dict[int, int] = {}
+    colors = []
+
+    for segment in segments:
+        midpoint_age = int(np.floor(segment[:, 0].mean() + 0.5))
+        if midpoint_age in supported_ages:
+            colors.append(color)
+        else:
+            stripe_index = stripe_index_by_age.get(midpoint_age, 0)
+            stripe_index_by_age[midpoint_age] = stripe_index + 1
+            colors.append(color if stripe_index % 2 == 0 else (0, 0, 0, 0))
+
+    ax.add_collection(LineCollection(segments, colors=colors, linewidths=2.5, zorder=4))
+    # Dashed legend proxy represents unsupported/low-count age ranges.
+    ax.plot([], [], color=color, lw=2.5, linestyle="--", label=label)
+
+
 def plot(
     df: pd.DataFrame,
     estimate_quantiles: dict[float, pd.DataFrame],
@@ -335,9 +363,18 @@ def plot(
         if valid and not fit_points.empty:
             best_name = min(valid, key=lambda name: valid[name]["aic"])
             best = valid[best_name]
-            xs = np.linspace(float(fit_points["age_days"].min()), float(fit_points["age_days"].max()), 400)
-            ax.plot(xs, best["func"](xs, *best["params"]), color=color, lw=2.5,
-                    label=f"Best estimate fit to {q:.0%}: {best_name}")
+            # Extend the fitted formula through the oldest observed backtest age.
+            xs = np.linspace(
+                float(fit_points["age_days"].min()),
+                float(df["age_days"].max()),
+                800,
+            )
+            ys = best["func"](xs, *best["params"])
+            add_estimate_fit_curve(
+                ax, xs, ys, fit_points, color,
+                f"Best estimate fit to {q:.0%}: {best_name} "
+                "(dashed = low-count extrapolation)",
+            )
 
         iq = interval_quantiles[q]
         iq = iq[iq["age_days"] >= FIT_MIN_AGE_DAYS]
@@ -349,20 +386,32 @@ def plot(
         if valid_interval and not interval_fit_points.empty:
             best_name = min(valid_interval, key=lambda name: valid_interval[name]["aic"])
             best = valid_interval[best_name]
-            xs = np.linspace(float(interval_fit_points["age_days"].min()), float(interval_fit_points["age_days"].max()), 400)
+            xs = np.linspace(
+                float(interval_fit_points["age_days"].min()),
+                float(interval_fit_points["age_days"].max()),
+                400,
+            )
             ys = best["func"](xs, *best["params"])
-            add_striped_curve(ax, xs, ys, color,
-                              f"Best interval fit to {q:.0%}: {best_name} (red/{q:.0%} color)")
+            add_striped_curve(
+                ax, xs, ys, color,
+                f"Best interval fit to {q:.0%}: {best_name} (red/{q:.0%} color)",
+            )
 
     ax.set_xlim(left=FIT_MIN_AGE_DAYS)
     tick_max = int(np.ceil(df["age_days"].max() / 21.0) * 21)
-    ax.xaxis.set_major_locator(FixedLocator(np.arange(FIT_MIN_AGE_DAYS, tick_max + 1, 21)))
-    ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{int(value)} days"))
+    ax.xaxis.set_major_locator(
+        FixedLocator(np.arange(FIT_MIN_AGE_DAYS, tick_max + 1, 21))
+    )
+    ax.xaxis.set_major_formatter(
+        FuncFormatter(lambda value, _: f"{int(value)} days")
+    )
     ax.set_yscale("symlog", linthresh=Y_LINTHRESH, linscale=1.0)
     ax.set_ylim(bottom=1)
     y_ticks = [1, 2, 3, 5, 7, 10, 15, 20, 30, 40, 50, 70, 100, 150, 300, 500]
     ax.yaxis.set_major_locator(FixedLocator(y_ticks))
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: "1 day" if value == 1 else f"{value:g} days"))
+    ax.yaxis.set_major_formatter(
+        FuncFormatter(lambda value, _: "1 day" if value == 1 else f"{value:g} days")
+    )
     ax.yaxis.set_minor_locator(NullLocator())
     ax.set_xlabel("Days since second successful review")
     ax.set_ylabel("Estimated gap / observed interval (days, symlog scale)")
@@ -370,7 +419,13 @@ def plot(
         f"Decay-weighted {ESTIMATE_PERCENTILE:.0%} gap estimate, "
         f"decay={DECAY}, practice type {PRACTICE_TYPE}"
     )
-    ax.legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0, frameon=True)
+    ax.legend(
+        fontsize=8,
+        loc="upper left",
+        bbox_to_anchor=(1.01, 1.0),
+        borderaxespad=0,
+        frameon=True,
+    )
     fig.subplots_adjust(right=0.68)
     ax.grid(alpha=0.3, which="both")
     fig.tight_layout()
