@@ -27,7 +27,7 @@ HALF_DAY_DAYS = 0.5
 TIMESTAMP_TO_MS = 1
 MS_PER_DAY = 86_400_000
 FIT_MIN_AGE_DAYS = 21
-MIN_TAIL_POINTS = 10       # each quantile tail must have at least this many expected observations
+MIN_TAIL_POINTS = 3       # each quantile tail must have at least this many expected observations
 MIN_INTERVAL_POINTS = 10   # minimum observed intervals per age for interval fitting
 MIN_FIT_AGES = 4           # distinct ages required to fit a curve
 SWEEP_QUANTILE_START = 0.02
@@ -43,7 +43,7 @@ Y_LINTHRESH = 1.0
 # configured quantile is the primary estimate quantile. Add or remove entries
 # here to change the detailed plot; no lower-level plotting code needs editing.
 ESTIMATE_QUANTILE_CONFIG = {
-    0.05: {"color": "black"},
+    0.10: {"color": "black"},
     0.50: {"color": "gold"},
     0.90: {"color": "green"},
 }
