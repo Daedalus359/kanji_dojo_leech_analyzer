@@ -18,7 +18,7 @@ from kanji_dojo_loader import load_kanji_dojo
 
 PRACTICE_TYPE = 12
 ESTIMATE_PERCENTILE = 0.90   # candidate estimate: weighted 90th percentile of gaps
-FIT_QUANTILE = 0.30          # configurable quantile used for curve fitting (e.g. 0.05)
+FIT_QUANTILE = 0.10          # configurable quantile used for curve fitting (e.g. 0.05)
 FIT_MIN_AGE_DAYS = 21         # minimum age plotted and used for curve fitting
 DECAY = 0.90                 # weight = DECAY ** (reviews ago - 1); most recent gap = 1.0
 PASS_MIN_GRADE = 2           # grades 1-4; 1 = Again (fail), 2-4 = successful
@@ -26,7 +26,7 @@ MIN_PRIOR_GAPS = 3           # minimum successful gaps required before an estima
 MIN_GAP_DAYS = 1.0           # minimum interval (days) counted as a data point
 TIMESTAMP_TO_MS = 1          # multiplier to convert timestamps to ms (1 if ms, 1000 if seconds)
 MS_PER_DAY = 86_400_000
-MIN_BIN_COUNT = 30           # minimum backtest points at an age required for curve fitting
+MIN_BIN_COUNT = 10           # minimum backtest points at an age required for curve fitting
 PLOT_PATH = "leech_backtest_q10.png"
 Y_LINTHRESH = 1.0            # symlog: linear within +/-1 day, logarithmic beyond
 
@@ -194,8 +194,7 @@ def fit_models(binned: pd.DataFrame) -> dict[str, dict]:
 
 def report(fits_by_quantile: dict[float, dict[str, dict]]) -> None:
     for q, fits in fits_by_quantile.items():
-        print(f"
-Fit quality for per-age {q:.0%} quantile:")
+        print(f"\nFit quality for per-age {q:.0%} quantile:")
         if "_insufficient" in fits:
             print(f"Too few qualifying ages to fit curves ({fits['_insufficient']} points; need at least 4).")
             continue
@@ -317,8 +316,7 @@ def plot(
     ax.grid(alpha=0.3, which="both")
     fig.tight_layout()
     fig.savefig(PLOT_PATH, dpi=150)
-    print(f"
-Plot saved to {PLOT_PATH}")
+    print(f"\nPlot saved to {PLOT_PATH}")
     plt.show()
 
 def main() -> None:
