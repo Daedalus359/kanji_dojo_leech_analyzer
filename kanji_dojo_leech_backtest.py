@@ -73,15 +73,19 @@ def qualifying_reviews(grades: np.ndarray) -> np.ndarray:
     return qual
 
 
-def backtest_card(ts_ms: np.ndarray, grades: np.ndarray) -> list[tuple[int, float, float]]:
+def backtest_card(
+    ts_ms: np.ndarray,
+    grades: np.ndarray,
+    card_key: str = "<unknown>",
+) -> list[tuple[int, float, float]]:
     """
     Origins are qualifying successful reviews T. Data are intervals from a
     qualifying review A to the card's next review B, kept when at least
     MIN_GAP_DAYS. For origin T, only intervals with B < T are used.
-    Returns (age_days, estimate_days, current_interval_days) triples, where age
+    Returns (age_days, estimate_days, next_interval_days) triples, where age
     is elapsed time since the second qualifying review, rounded to the nearest day.
-    The current interval is retained for distribution analysis only if T's grade
-    is 3 or 4; other origins receive NaN for that field.
+    The interval distribution value is the interval immediately following T,
+    included only when T is graded 3 or 4 and a subsequent review exists.
     """
     qual = qualifying_reviews(grades)
     q_idx = np.flatnonzero(qual)
@@ -103,8 +107,18 @@ def backtest_card(ts_ms: np.ndarray, grades: np.ndarray) -> list[tuple[int, floa
         weights = DECAY ** (T - ends_t - 1)   # reviews ago: review T-1 -> weight 1.0
         est = weighted_percentile(vals_all[mask], weights, ESTIMATE_PERCENTILE)
         age_days = int(np.floor((ts_ms[T] - ts_ms[s_start]) / MS_PER_DAY + 0.5))
-        current_interval = float(gaps[T - 1]) if grades[T] in (3, 4) else np.nan
-        out.append((age_days, est, current_interval))
+
+        next_interval = np.nan
+        if grades[T] in (3, 4) and T < len(gaps):
+            next_interval = float(gaps[T])
+            if not np.isfinite(next_interval) or next_interval < MIN_GAP_DAYS:
+                raise ValueError(
+                    f"Grade {grades[T]} review has an invalid following interval: "
+                    f"card key={card_key}, review index={T}, "
+                    f"interval={next_interval:.6g} days; expected at least "
+                    f"{MIN_GAP_DAYS:g} day. Check timestamps and interval semantics."
+                )
+        out.append((age_days, est, next_interval))
     return out
 
 
@@ -114,6 +128,7 @@ def run_backtest(reviews: pd.DataFrame) -> pd.DataFrame:
         triples = backtest_card(
             g["timestamp"].to_numpy(dtype=float),
             g["grade"].to_numpy(dtype=int),
+            card_key=str(key),
         )
         rows.extend(
             (key, age_days, estimate, interval)
