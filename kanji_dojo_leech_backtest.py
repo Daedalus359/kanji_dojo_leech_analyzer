@@ -19,7 +19,7 @@ from kanji_dojo_loader import load_kanji_dojo
 
 PRACTICE_TYPE = 12
 ESTIMATE_PERCENTILE = 0.90   # candidate estimate: weighted 90th percentile of gaps
-FIT_QUANTILE = 0.10          # configurable quantile used for curve fitting (e.g. 0.05)
+FIT_QUANTILE = 0.05          # configurable quantile used for curve fitting (e.g. 0.05)
 FIT_MIN_AGE_DAYS = 21         # minimum age plotted and used for curve fitting
 DECAY = 0.90                 # weight = DECAY ** (reviews ago - 1); most recent gap = 1.0
 PASS_MIN_GRADE = 2           # grades 1-4; 1 = Again (fail), 2-4 = successful
