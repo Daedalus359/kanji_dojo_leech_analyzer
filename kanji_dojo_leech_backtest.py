@@ -18,16 +18,15 @@ from kanji_dojo_loader import load_kanji_dojo
 
 PRACTICE_TYPE = 12
 ESTIMATE_PERCENTILE = 0.90   # candidate estimate: weighted 90th percentile of gaps
-FIT_QUANTILE = 0.10          # quantile of estimates to characterize vs review count
+FIT_QUANTILE = 0.30          # configurable quantile used for curve fitting (e.g. 0.05)
+FIT_MIN_AGE_DAYS = 21         # minimum age plotted and used for curve fitting
 DECAY = 0.90                 # weight = DECAY ** (reviews ago - 1); most recent gap = 1.0
 PASS_MIN_GRADE = 2           # grades 1-4; 1 = Again (fail), 2-4 = successful
 MIN_PRIOR_GAPS = 3           # minimum successful gaps required before an estimate is made
 MIN_GAP_DAYS = 1.0           # minimum interval (days) counted as a data point
 TIMESTAMP_TO_MS = 1          # multiplier to convert timestamps to ms (1 if ms, 1000 if seconds)
 MS_PER_DAY = 86_400_000
-N_BINS = 30                  # log-spaced bins over review count
-MIN_BIN_COUNT = 20           # minimum backtest points per bin for quantile/fit
-COHORT_N = 2               # balanced-cohort check: cards observed at every n up to this
+MIN_BIN_COUNT = 30           # minimum backtest points at an age required for curve fitting
 PLOT_PATH = "leech_backtest_q10.png"
 Y_LINTHRESH = 1.0            # symlog: linear within +/-1 day, logarithmic beyond
 
@@ -78,8 +77,8 @@ def backtest_card(ts_ms: np.ndarray, grades: np.ndarray) -> list[tuple[int, floa
     Origins are qualifying successful reviews T. Data are intervals from a
     qualifying review A to the card's next review B, kept when at least
     MIN_GAP_DAYS. For origin T, only intervals with B < T are used.
-    Returns (n, estimate_days) pairs, where n counts reviews since the
-    second qualifying review (n = 0 there).
+    Returns (age_days, estimate_days) pairs, where age_days is elapsed time
+    since the second qualifying review, rounded to the nearest day.
     """
     qual = qualifying_reviews(grades)
     q_idx = np.flatnonzero(qual)
@@ -100,7 +99,8 @@ def backtest_card(ts_ms: np.ndarray, grades: np.ndarray) -> list[tuple[int, floa
         ends_t = ends[mask]
         weights = DECAY ** (T - ends_t - 1)   # reviews ago: review T-1 -> weight 1.0
         est = weighted_percentile(vals_all[mask], weights, ESTIMATE_PERCENTILE)
-        out.append((int(T) - s_start, est))
+        age_days = int(np.floor((ts_ms[T] - ts_ms[s_start]) / MS_PER_DAY + 0.5))
+        out.append((age_days, est))
     return out
 
 
@@ -111,22 +111,17 @@ def run_backtest(reviews: pd.DataFrame) -> pd.DataFrame:
             g["timestamp"].to_numpy(dtype=float),
             g["grade"].to_numpy(dtype=int),
         )
-        rows.extend((key, n, est) for n, est in pairs)
-    return pd.DataFrame(rows, columns=["key", "n", "estimate"])
+        rows.extend((key, age_days, est) for age_days, est in pairs)
+    return pd.DataFrame(rows, columns=["key", "age_days", "estimate"])
 
 
-def binned_quantiles(df: pd.DataFrame, q: float) -> pd.DataFrame:
-    hi = float(df["n"].max()) + 1.0
-    edges = np.unique(np.concatenate([[-0.5], np.geomspace(1.0, hi, N_BINS)]))
-    bins = np.digitize(df["n"].to_numpy(), edges) - 1
-    tmp = df.assign(bin=bins)
-    g = tmp.groupby("bin")
-    out = pd.DataFrame({
-        "n": g["n"].median(),
-        "q": g["estimate"].quantile(q),
-        "count": g.size(),
-    })
-    return out[out["count"] >= MIN_BIN_COUNT].reset_index(drop=True)
+def age_quantiles(df: pd.DataFrame, q: float) -> pd.DataFrame:
+    """Calculate a quantile for each exact rounded age, without age binning."""
+    g = df.groupby("age_days")["estimate"]
+    return g.agg(
+        q=lambda values: values.quantile(q),
+        count="size",
+    ).reset_index()
 
 
 MODELS = {
@@ -146,17 +141,34 @@ MODELS = {
         lambda x, a, b, c: c + a * x / (b + x),
         [1.0, 10.0, 0.0],
     ),
+    "log_then_linear": (
+        lambda x, a, b, c, d: (
+            a + b * np.log(np.minimum(x, c) + 1.0) + d * np.maximum(x - c, 0.0)
+        ),
+        [1.0, 0.1, 30.0, 0.01],
+    ),
 }
 
 
 def fit_models(binned: pd.DataFrame) -> dict[str, dict]:
-    x = binned["n"].to_numpy(dtype=float)
+    x = binned["age_days"].to_numpy(dtype=float)
     y = binned["q"].to_numpy(dtype=float)
     sigma = 1.0 / np.sqrt(binned["count"].to_numpy(dtype=float))
     results = {}
     for name, (func, p0) in MODELS.items():
         try:
-            params, cov = curve_fit(func, x, y, p0=p0, sigma=sigma, maxfev=20_000)
+            if name == "log_then_linear":
+                # c is the breakpoint age; constrain it to the observed age range.
+                lower = [-np.inf, -np.inf, float(x.min()), -np.inf]
+                upper = [np.inf, np.inf, float(x.max()), np.inf]
+                params, cov = curve_fit(
+                    func, x, y, p0=p0, sigma=sigma,
+                    bounds=(lower, upper), maxfev=20_000,
+                )
+            else:
+                params, cov = curve_fit(
+                    func, x, y, p0=p0, sigma=sigma, maxfev=20_000
+                )
         except (RuntimeError, ValueError) as exc:
             results[name] = {"error": str(exc)}
             continue
@@ -180,107 +192,134 @@ def fit_models(binned: pd.DataFrame) -> dict[str, dict]:
     return results
 
 
-def report(binned: pd.DataFrame, fits: dict[str, dict]) -> None:
-    print(f"\nBinned {FIT_QUANTILE:.0%}-quantile points used for fitting: {len(binned)}")
-    print("\nModel fit quality (on binned points; RMSE in days; lower AIC is better):")
-    print(f"{'model':<16}{'R2':>8}{'RMSE_days':>12}{'AIC':>10}  parameters (±stderr)")
-    for name, r in fits.items():
-        if "error" in r:
-            print(f"{name:<16} fit failed: {r['error']}")
+def report(fits_by_quantile: dict[float, dict[str, dict]]) -> None:
+    for q, fits in fits_by_quantile.items():
+        print(f"
+Fit quality for per-age {q:.0%} quantile:")
+        if "_insufficient" in fits:
+            print(f"Too few qualifying ages to fit curves ({fits['_insufficient']} points; need at least 4).")
             continue
-        params = ", ".join(
-            f"{p:.4g}±{s:.2g}" for p, s in zip(r["params"], r["stderr"])
+
+        print("Model fit quality (RMSE in days; lower AIC is better):")
+        print(f"{'model':<20}{'R2':>8}{'RMSE_days':>12}{'AIC':>10}  parameters (±stderr)")
+        for name, result in fits.items():
+            if "error" in result:
+                print(f"{name:<20} fit failed: {result['error']}")
+                continue
+            params = ", ".join(
+                f"{value:.4g}±{stderr:.2g}"
+                for value, stderr in zip(result["params"], result["stderr"])
+            )
+            print(
+                f"{name:<20}{result['r2']:>8.3f}"
+                f"{result['rmse_days']:>12.3f}{result['aic']:>10.2f}  {params}"
+            )
+
+        valid = {
+            name: result for name, result in fits.items()
+            if "error" not in result
+        }
+        if valid:
+            best = min(valid, key=lambda name: valid[name]["aic"])
+            print(f"Best fit by AIC: {best}")
+        else:
+            print("No model fit succeeded.")
+
+def plot(
+    df: pd.DataFrame,
+    quantiles_by_level: dict[float, pd.DataFrame],
+    fits_by_quantile: dict[float, dict[str, dict]],
+) -> None:
+    df = df[df["age_days"] >= FIT_MIN_AGE_DAYS]
+
+    fig, ax = plt.subplots(figsize=(12, 7))
+    ax.scatter(
+        df["age_days"], df["estimate"], s=4, alpha=0.16, color="grey",
+        label="Backtest estimates (all cards, all T)",
+    )
+
+    palette = plt.get_cmap("tab10")
+    for index, (q, quantiles) in enumerate(quantiles_by_level.items()):
+        quantiles = quantiles[quantiles["age_days"] >= FIT_MIN_AGE_DAYS]
+        if q == FIT_QUANTILE:
+            color = "black"
+        elif q == 0.50:
+            color = "yellow"
+        elif q == 0.90:
+            color = "green"
+        else:
+            color = palette(index % 10)
+
+        ax.scatter(
+            quantiles["age_days"], quantiles["q"],
+            s=np.clip(quantiles["count"], 10, 300) / 2,
+            color=color, edgecolor="black", linewidth=0.5, zorder=5,
+            label=f"Per-age {q:.0%} quantile",
         )
-        print(f"{name:<16}{r['r2']:>8.3f}{r['rmse_days']:>12.3f}{r['aic']:>10.2f}  {params}")
 
-    valid = {k: v for k, v in fits.items() if "error" not in v}
-    if valid:
-        best = min(valid, key=lambda k: valid[k]["aic"])
-        print(f"\nLowest AIC: {best}")
-
-
-def plot(df: pd.DataFrame, binned: pd.DataFrame, fits: dict[str, dict]) -> None:
-    fig, ax = plt.subplots(figsize=(9, 6))
-    ax.scatter(df["n"], df["estimate"], s=4, alpha=0.08, color="grey",
-               label="Backtest estimates (all cards, all T)")
-    ax.scatter(binned["n"], binned["q"], s=np.clip(binned["count"], 10, 300) / 2,
-               color="black", zorder=5, label=f"Binned {FIT_QUANTILE:.0%} quantile")
-    for q, color in ((0.50, "yellow"), (0.90, "green")):
-        bq = binned_quantiles(df, q)
-        ax.scatter(bq["n"], bq["q"], s=np.clip(bq["count"], 10, 300) / 2,
-                   color=color, edgecolor="black", linewidth=0.5, zorder=5,
-                   label=f"Binned {q:.0%} quantile")
-
-    xs = np.linspace(binned["n"].min(), binned["n"].max(), 400)
-    for name, r in fits.items():
-        if "error" in r:
+        fits = fits_by_quantile.get(q, {})
+        valid = {
+            name: result for name, result in fits.items()
+            if "error" not in result
+        }
+        if not valid:
             continue
-        ax.plot(xs, r["func"](xs, *r["params"]), lw=2,
-                label=f"{name} (R²={r['r2']:.3f})")
 
-    ax.set_xscale("symlog", linthresh=1.0)
+        best_name = min(valid, key=lambda name: valid[name]["aic"])
+        best = valid[best_name]
+        fit_points = quantiles[
+            quantiles["count"] >= MIN_BIN_COUNT
+        ]
+        if fit_points.empty:
+            continue
+
+        xs = np.linspace(
+            max(FIT_MIN_AGE_DAYS, float(fit_points["age_days"].min())),
+            float(fit_points["age_days"].max()),
+            400,
+        )
+        ax.plot(
+            xs, best["func"](xs, *best["params"]),
+            color=color, lw=2.5,
+            label=f"Best fit to {q:.0%} quantile: {best_name}",
+        )
+
+    ax.set_xlim(left=FIT_MIN_AGE_DAYS)
+    tick_max = int(np.ceil(df["age_days"].max() / 21.0) * 21)
+    ax.xaxis.set_major_locator(
+        FixedLocator(np.arange(FIT_MIN_AGE_DAYS, tick_max + 1, 21))
+    )
+    ax.xaxis.set_major_formatter(
+        FuncFormatter(lambda value, _: f"{int(value)} days")
+    )
     ax.set_yscale("symlog", linthresh=Y_LINTHRESH, linscale=1.0)
-    ax.yaxis.set_major_locator(FixedLocator([0.1, 1, 2, 3, 4, 5] + list(range(10, 500, 5))))
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: "1 day" if v == 1 else f"{v:g} days"))
+    ax.set_ylim(bottom=1)
+    y_ticks = [1, 2, 3, 5, 7, 10, 15, 20, 30, 40, 50, 70, 100, 150, 300, 500]
+    ax.yaxis.set_major_locator(FixedLocator(y_ticks))
+    ax.yaxis.set_major_formatter(
+        FuncFormatter(lambda value, _: "1 day" if value == 1 else f"{value:g} days")
+    )
     ax.yaxis.set_minor_locator(NullLocator())
-    ax.set_xlabel("Reviews since second successful review (n)")
+    ax.set_xlabel("Days since second successful review")
     ax.set_ylabel("Estimated gap (days, symlog scale)")
     ax.set_title(
         f"Decay-weighted {ESTIMATE_PERCENTILE:.0%} gap estimate, "
         f"decay={DECAY}, practice type {PRACTICE_TYPE}"
     )
-    ax.legend(fontsize=8)
+    ax.legend(
+        fontsize=8,
+        loc="upper left",
+        bbox_to_anchor=(1.01, 1.0),
+        borderaxespad=0,
+        frameon=True,
+    )
+    fig.subplots_adjust(right=0.72)
     ax.grid(alpha=0.3, which="both")
     fig.tight_layout()
     fig.savefig(PLOT_PATH, dpi=150)
-    print(f"\nPlot saved to {PLOT_PATH}")
+    print(f"
+Plot saved to {PLOT_PATH}")
     plt.show()
-
-
-def cohort_analysis(bt: pd.DataFrame) -> None:
-    """
-    Balanced-panel check: keep only cards with an estimate at every n in
-    0..COHORT_N, so the same cards contribute to every bin and composition
-    cannot produce a trend. Reports within-card slopes and plots trajectories.
-    """
-    max_n = bt.groupby("key")["n"].max()
-    keys = max_n[max_n >= COHORT_N].index
-    c = bt[bt["key"].isin(keys) & (bt["n"] <= COHORT_N)]
-    per_card = c.groupby("key")["n"].nunique()
-    full = per_card[per_card == COHORT_N + 1].index
-    c = c[c["key"].isin(full)]
-    n_cards = c["key"].nunique()
-    if n_cards < 10:
-        print(f"Only {n_cards} cards have a complete panel to n={COHORT_N}; skipping cohort check.")
-        return
-
-    wide = c.pivot(index="key", columns="n", values="estimate")
-    ns = wide.columns.to_numpy(dtype=float)
-    slopes = np.array([np.polyfit(ns, row, 1)[0] for row in wide.to_numpy()])
-    print(f"\nBalanced cohort: {n_cards} cards with estimates at every n = 0..{COHORT_N}")
-    print(f"Within-card slope (days per review): median {np.median(slopes):+.3f}, "
-          f"share of cards increasing {np.mean(slopes > 0):.1%}")
-
-    fig, ax = plt.subplots(figsize=(9, 6))
-    ax.plot(ns, wide.to_numpy().T, color="grey", alpha=0.15, lw=0.8)
-    for q, color in ((0.10, "black"), (0.50, "gold"), (0.90, "green")):
-        ax.plot(ns, wide.quantile(q).to_numpy(), marker="o", color=color, lw=2,
-                label=f"Cohort {q:.0%} quantile")
-    ax.set_yscale("symlog", linthresh=Y_LINTHRESH, linscale=1.0)
-    ax.yaxis.set_major_locator(FixedLocator([0.1, 1, 2, 3, 4, 5] + list(range(10, 500, 5))))
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: "1 day" if v == 1 else f"{v:g} days"))
-    ax.yaxis.set_minor_locator(NullLocator())
-    ax.set_xlabel("Reviews since second successful review (n)")
-    ax.set_ylabel("Estimated gap (days, symlog scale)")
-    ax.set_title(f"Balanced cohort ({n_cards} cards), n = 0..{COHORT_N}")
-    ax.legend(fontsize=8)
-    ax.grid(alpha=0.3)
-    fig.tight_layout()
-    out_path = PLOT_PATH.replace(".png", "_cohort.png")
-    fig.savefig(out_path, dpi=150)
-    print(f"Cohort plot saved to {out_path}")
-    plt.show()
-
 
 def main() -> None:
     data = load_kanji_dojo(prompt=True)
@@ -296,16 +335,29 @@ def main() -> None:
         sys.exit(1)
     print(f"Backtest points: {len(bt)}")
 
-    binned = binned_quantiles(bt, FIT_QUANTILE)
-    if len(binned) < 4:
-        print("Too few bins with sufficient counts to fit curves.")
+    quantile_levels = list(dict.fromkeys([FIT_QUANTILE, 0.50, 0.90]))
+    quantiles_by_level = {
+        q: age_quantiles(bt, q) for q in quantile_levels
+    }
+    fits_by_quantile = {}
+
+    for q, quantiles in quantiles_by_level.items():
+        fit_points = quantiles[
+            (quantiles["age_days"] >= FIT_MIN_AGE_DAYS)
+            & (quantiles["count"] >= MIN_BIN_COUNT)
+        ].reset_index(drop=True)
+
+        if len(fit_points) < 4:
+            fits_by_quantile[q] = {"_insufficient": len(fit_points)}
+        else:
+            fits_by_quantile[q] = fit_models(fit_points)
+
+    if not any("_insufficient" not in fits for fits in fits_by_quantile.values()):
+        print("Too few ages with sufficient counts to fit any quantile.")
         sys.exit(1)
 
-    fits = fit_models(binned)
-    report(binned, fits)
-    plot(bt, binned, fits)
-    cohort_analysis(bt)
-
+    report(fits_by_quantile)
+    plot(bt, quantiles_by_level, fits_by_quantile)
 
 if __name__ == "__main__":
     main()
