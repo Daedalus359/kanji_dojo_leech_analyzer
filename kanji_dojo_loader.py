@@ -175,8 +175,11 @@ def _to_string(s: pd.Series) -> pd.Series:
     """Text dtype with pd.NA for NULLs."""
     return s.astype("string")
 
+def _to_nullable_int(s: pd.Series) -> pd.Series:
+    """Nullable integer dtype (Int64) with pd.NA for NULLs."""
+    return s.astype("Int64")
 
-# Table name -> {column name -> converter}. Add new entries here.
+
 COLUMN_TYPES: dict[str, dict[str, ColumnConverter]] = {
     "fsrs_card": {
         "last_review": _epoch_ms_to_datetime,
@@ -190,6 +193,10 @@ COLUMN_TYPES: dict[str, dict[str, ColumnConverter]] = {
         "kanji_reading": _to_string,
         "kana_reading": _to_string,
         "meaning": _to_string,
+        "word_id": _to_nullable_int,
+    },
+    "text_analysis": {
+        "timestamp": _epoch_ms_to_datetime,
     },
 }
 
