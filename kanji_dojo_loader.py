@@ -2,6 +2,7 @@
 """Read-only loader for Kanji Dojo SQLite databases (WSL2)."""
 from __future__ import annotations
 
+import logging
 import shutil
 import sqlite3
 import sys
@@ -9,12 +10,15 @@ import tempfile
 from contextlib import closing
 from dataclasses import dataclass, fields
 from datetime import datetime
+from enum import IntEnum
 from pathlib import Path
-from typing import Callable
-from typing import TypeVar
-from tzlocal import get_localzone
+from typing import Callable, TypeVar
 
 import pandas as pd
+from tzlocal import get_localzone
+
+log = logging.getLogger("kanji_dojo")
+
 
 KANJI_DOJO_DIR = Path("/mnt/c/Users/kevin/AppData/Local/Kanji Dojo Source")
 USER_DB = KANJI_DOJO_DIR / "user_data.sqlite"
@@ -24,9 +28,27 @@ BACKUP_DIR = Path(
 )
 TIME_FMT = "%Y/%m/%d %H:%M"
 TABLE_SUFFIX = "_table"
+EXPECTED_USER_SCHEMA_VERSION = 12
 LOCAL_TZ = str(get_localzone())  # e.g. "America/New_York"; override with a fixed name if needed
 
 T = TypeVar("T")
+ColumnConverter = Callable[[pd.Series], pd.Series]
+
+# ----- Codes from SrsComponents.kt -----
+
+class PracticeType(IntEnum):
+    CHARACTER_WRITING = 0
+    VOCAB_WRITING = 12
+    OTHER_1 = 1    # not used by the owner
+    OTHER_10 = 10  # not used by the owner
+    OTHER_11 = 11  # not used by the owner
+
+
+class Grade(IntEnum):
+    AGAIN = 1
+    HARD = 2
+    GOOD = 3
+    EASY = 4
 
 
 @dataclass
@@ -38,15 +60,21 @@ class KanjiDojoData:
     latest_backup: datetime | None
 
 # https://github.com/Daedalus359/Kanji-Dojo/blob/65cd3201b322d805cd4591756fabd4b89024d989/core/src/commonMain/sqldelight_user_data/ua/syt0r/kanji/core/user_data/db/UserData.sq#L7
+
 @dataclass
 class KDUserData:
-    fsrs_card_table: pd.DataFrame
-    letter_deck_table: pd.DataFrame
-    letter_deck_entry_table: pd.DataFrame
-    review_history_table: pd.DataFrame
-    text_analysis_table: pd.DataFrame #I don't use this one
-    vocab_deck_table: pd.DataFrame
-    vocab_deck_entry_table: pd.DataFrame
+    """
+    Units: *_time / timestamp / last_review columns are timezone-aware datetimes
+    in local_tz; duration / interval columns are timedeltas; practice_type is a
+    PracticeType category; grade is a Grade category (ordered).
+    """
+    fsrs_card_table: pd.DataFrame          # PK (key, practice_type)
+    letter_deck_table: pd.DataFrame        # sorted by position, descending
+    letter_deck_entry_table: pd.DataFrame  # PK (character, deck_id)
+    review_history_table: pd.DataFrame     # PK (key, practice_type, timestamp)
+    text_analysis_table: pd.DataFrame      # unused by the owner
+    vocab_deck_table: pd.DataFrame         # sorted by position, descending
+    vocab_deck_entry_table: pd.DataFrame   # PK id
 
 # starting point:
 # https://github.com/Daedalus359/Kanji-Dojo/blob/65cd3201b322d805cd4591756fabd4b89024d989/core/src/commonMain/sqldelight_app_data/ua/syt0r/kanji/core/app_data/db/Letters.sq
@@ -111,12 +139,15 @@ def _build_tables(cls: type[T], tables: dict[str, pd.DataFrame]) -> T:
 
 def _print_counts(obj: object) -> None:
     for f in fields(obj):
-        print(f"  {_table_name(f.name)}: {len(getattr(obj, f.name))} rows")
+        n = len(getattr(obj, f.name))
+        print(f"  {_table_name(f.name)}: {n} rows")
+        log.debug("%s: %d rows", _table_name(f.name), n)
 
 
 def _latest_backup(backup_dir: Path) -> datetime | None:
     """Return the modification time of the newest file in the backup folder."""
     if not backup_dir.is_dir():
+        log.warning("Backup directory not found: %s", backup_dir)
         return None
     mtimes = [p.stat().st_mtime for p in backup_dir.rglob("*") if p.is_file()]
     return datetime.fromtimestamp(max(mtimes)) if mtimes else None
@@ -134,11 +165,20 @@ def _copy_db(src: Path, dst_dir: Path) -> Path:
     """Copy a database plus any WAL/SHM sidecars so uncheckpointed writes are included."""
     dst = dst_dir / src.name
     shutil.copy2(src, dst)
+    log.debug("Copied %s", src.name)
     for suffix in ("-wal", "-shm"):
         sidecar = src.with_name(src.name + suffix)
         if sidecar.exists():
             shutil.copy2(sidecar, dst_dir / sidecar.name)
+            log.debug("Copied sidecar %s", sidecar.name)
     return dst
+
+
+def _schema_version(db_path: Path) -> int:
+    """Read PRAGMA user_version (SQLDelight stores its schema version here)."""
+    uri = db_path.as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        return conn.execute("PRAGMA user_version").fetchone()[0]
 
 
 def _read_all_tables(db_path: Path) -> dict[str, pd.DataFrame]:
@@ -152,13 +192,12 @@ def _read_all_tables(db_path: Path) -> dict[str, pd.DataFrame]:
                 "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
             )
         ]
-        return {
+        tables = {
             name: pd.read_sql_query(f'SELECT * FROM "{name}"', conn)
             for name in names
         }
-
-
-ColumnConverter = Callable[[pd.Series], pd.Series]
+    log.info("Read %d tables from %s", len(tables), db_path.name)
+    return tables
 
 
 def _epoch_ms_to_datetime(s: pd.Series) -> pd.Series:
@@ -175,19 +214,48 @@ def _to_string(s: pd.Series) -> pd.Series:
     """Text dtype with pd.NA for NULLs."""
     return s.astype("string")
 
+
 def _to_nullable_int(s: pd.Series) -> pd.Series:
     """Nullable integer dtype (Int64) with pd.NA for NULLs."""
     return s.astype("Int64")
+
+
+def _enum_category(enum_cls: type[IntEnum], *, ordered: bool = False) -> ColumnConverter:
+    """
+    Map integer codes to enum member names as a pandas Categorical.
+    Unknown codes become NA and are logged rather than silently kept.
+    """
+    names = [m.name for m in enum_cls]
+    valid_codes = [m.value for m in enum_cls]
+
+    def convert(s: pd.Series) -> pd.Series:
+        unknown = sorted(set(s.dropna().unique()) - set(valid_codes))
+        if unknown:
+            log.warning("%s: unknown codes %s set to NA", enum_cls.__name__, unknown)
+        codes = s.where(s.isin(valid_codes))
+        labels = codes.map(
+            lambda v: enum_cls(int(v)).name if pd.notna(v) else None
+        )
+        return pd.Categorical(labels, categories=names, ordered=ordered)
+
+    return convert
+
+
+_to_practice_type = _enum_category(PracticeType)
+_to_grade = _enum_category(Grade, ordered=True)
 
 
 COLUMN_TYPES: dict[str, dict[str, ColumnConverter]] = {
     "fsrs_card": {
         "last_review": _epoch_ms_to_datetime,
         "interval": _ms_to_timedelta,
+        "practice_type": _to_practice_type,
     },
     "review_history": {
         "timestamp": _epoch_ms_to_datetime,
         "duration": _ms_to_timedelta,
+        "practice_type": _to_practice_type,
+        "grade": _to_grade,
     },
     "vocab_deck_entry": {
         "kanji_reading": _to_string,
@@ -217,10 +285,12 @@ def _apply_column_types(*table_dicts: dict[str, pd.DataFrame]) -> None:
                 if col not in df.columns:
                     raise KeyError(f"Column '{col}' not found in table '{table}'")
                 df[col] = convert(df[col])
+                log.debug("Converted %s.%s", table, col)
 
     missing = set(COLUMN_TYPES) - found
     if missing:
         raise KeyError(f"Configured tables not found in any database: {sorted(missing)}")
+
 
 def load_kanji_dojo(prompt: bool = True) -> KanjiDojoData | None:
     """
@@ -239,38 +309,59 @@ def load_kanji_dojo(prompt: bool = True) -> KanjiDojoData | None:
     print(f"Latest backup:           {_fmt(latest_backup)}")
     print(f"user_data.sqlite mtime:  {_fmt(user_mtime)}")
     print(f"kanji_data.sqlite mtime: {_fmt(kanji_mtime)}")
+    log.info("Backup %s; user DB %s; kanji DB %s",
+             _fmt(latest_backup), _fmt(user_mtime), _fmt(kanji_mtime))
 
     if prompt and not _ask_yes_no("Copy and open the databases?"):
+        log.info("User declined; exiting without reading data.")
         print("Exiting without reading data.")
         return None
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="kanji_dojo_"))
+    log.debug("Temp directory: %s", tmp_dir)
     try:
         user_copy = _copy_db(USER_DB, tmp_dir)
         kanji_copy = _copy_db(KANJI_DB, tmp_dir)
+
+        version = _schema_version(user_copy)
+        if version != EXPECTED_USER_SCHEMA_VERSION:
+            raise RuntimeError(
+                f"user_data.sqlite schema version is {version}, but this loader "
+                f"expects {EXPECTED_USER_SCHEMA_VERSION}. Review the schema changes "
+                f"before updating EXPECTED_USER_SCHEMA_VERSION."
+            )
+        log.info("user_data.sqlite schema version %d verified", version)
+
         user_tables = _read_all_tables(user_copy)
         kanji_tables = _read_all_tables(kanji_copy)
         _apply_column_types(user_tables, kanji_tables)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)  # DataFrames live in memory
+        log.debug("Removed temp directory")
 
-    return KanjiDojoData(
+    data = KanjiDojoData(
         user_db=_build_tables(KDUserData, user_tables),
         kanji_db=_build_tables(KDKanjiData, kanji_tables),
         user_db_mtime=user_mtime,
         kanji_db_mtime=kanji_mtime,
         latest_backup=latest_backup,
     )
+    log.info("Loaded Kanji Dojo data into memory")
+    return data
 
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     kd_data = load_kanji_dojo()
     if kd_data is None:
         sys.exit(0)
     print("loaded to `kd_data`")
 
-    print("\nuser_data.sqlite (loaded to (kd_data.user_db) tables:")
+    print("\nuser_data.sqlite (loaded to kd_data.user_db) tables:")
     _print_counts(kd_data.user_db)
 
-    print("\nkanji_data.sqlite (loaded to (kd-data.kanji_db) tables:")
+    print("\nkanji_data.sqlite (loaded to kd_data.kanji_db) tables:")
     _print_counts(kd_data.kanji_db)
