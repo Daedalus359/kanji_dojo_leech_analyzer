@@ -3,8 +3,14 @@
 
 Ordinary backups are grouped into uninterrupted segments separated by backups
 whose filenames include a special-action suffix. For each segment, the longest
-ordinary-backup window is evaluated. A shared daily ratio-reset probability is
-then fit by Poisson maximum likelihood across all eligible card/window records.
+ordinary-backup window is evaluated. A daily ratio-decay probability is fitted
+by leave-one-window-out validation.
+
+The ratio-decay model has two configurable parameters:
+  --min-reset-ratio: current ratio must be at least this value (and > 1) to
+                     remain eligible for a daily decay event.
+  --reset-decay: fraction of the remaining ratio excess above 1 removed by
+                 each event. For example, 0.25 changes 2.0 to 1.75.
 
 Reads ZIP databases read-only via temporary files; source archives are unchanged.
 """
@@ -36,6 +42,8 @@ BUCKET_DAYS = 7.0
 MIN_BUCKET_N = 5
 STALE_DUE_DAYS = 7.0
 TOP_CARD_COUNT = 10
+DEFAULT_MIN_RESET_RATIO = 1.0
+DEFAULT_RESET_DECAY = 0.5
 FILENAME_RE = re.compile(
     r"^kanji-dojo-backup-(\d{4})-(\d{1,2})-(\d{1,2})-(\d{1,2})-(\d{1,2})(.*)\.zip$"
 )
@@ -45,7 +53,7 @@ MS_PER_DAY = 86_400_000.0
 @dataclass(frozen=True)
 class Backup:
     path: Path
-    timestamp: datetime
+    timestamp: datetime  # local naive; all filename times share the same timezone
     special: bool
     suffix: str
 
@@ -79,6 +87,7 @@ def discover_backups(directory: Path, start_at: datetime) -> list[Backup]:
 
 
 def selected_longest_windows(backups: list[Backup]) -> list[tuple[Backup, Backup]]:
+    """Return the longest clean ordinary-backup interval in each segment."""
     ordinary = [item for item in backups if not item.special]
     specials = [item for item in backups if item.special]
     segments: dict[int, list[Backup]] = {}
@@ -104,6 +113,7 @@ def _database_member(archive: zipfile.ZipFile) -> str:
 
 
 def load_snapshot(backup: Backup) -> Snapshot:
+    """Read the user DB from the archive, extracting it only to a temp directory."""
     with zipfile.ZipFile(backup.path) as archive:
         member = _database_member(archive)
         with tempfile.TemporaryDirectory(prefix="kd_backup_bt_") as tmp:
@@ -128,9 +138,9 @@ def load_snapshot(backup: Backup) -> Snapshot:
                 )
 
     if not {"key", "practice_type", "last_review", "interval"}.issubset(cards.columns):
-        raise ValueError(f"{backup.label}: fsrs_card schema is missing required columns")
+        raise ValueError(f"{backup.label}: fsrs_card missing required columns")
     if not {"key", "practice_type", "timestamp", "grade"}.issubset(reviews.columns):
-        raise ValueError(f"{backup.label}: review_history schema is missing required columns")
+        raise ValueError(f"{backup.label}: review_history missing required columns")
     cards["key"] = cards["key"].astype(str)
     reviews["key"] = reviews["key"].astype(str)
     cards["practice_type"] = pd.to_numeric(cards["practice_type"], errors="coerce")
@@ -186,23 +196,17 @@ def eval_log(params: tuple[float, float], age: float) -> float:
 
 
 def word_forms(entries: pd.DataFrame) -> dict[str, str]:
-    """Format vocab deck-entry id as kanji[kana], with sensible missing fallbacks."""
+    """Format vocab deck-entry id as kanji[kana], with missing-value fallbacks."""
     if entries.empty or "id" not in entries:
         return {}
-    kanji_col = "kanji_reading" if "kanji_reading" in entries else None
-    kana_col = "kana_reading" if "kana_reading" in entries else None
     result = {}
     for row in entries.itertuples(index=False):
-        key = str(getattr(row, "id"))
-        kanji = str(getattr(row, kanji_col)) if kanji_col else ""
-        kana = str(getattr(row, kana_col)) if kana_col else ""
-        kanji = "" if kanji.lower() in {"nan", "none", "<na>"} else kanji.strip()
-        kana = "" if kana.lower() in {"nan", "none", "<na>"} else kana.strip()
-        if kanji and kana:
-            label = f"{kanji}[{kana}]"
-        else:
-            label = kanji or kana or f"key={key}"
-        result[key] = label
+        key = str(row.id)
+        kanji = str(getattr(row, "kanji_reading", "") or "").strip()
+        kana = str(getattr(row, "kana_reading", "") or "").strip()
+        kanji = "" if kanji.lower() in {"nan", "none", "<na>"} else kanji
+        kana = "" if kana.lower() in {"nan", "none", "<na>"} else kana
+        result[key] = f"{kanji}[{kana}]" if kanji and kana else (kanji or kana or f"key={key}")
     return result
 
 
@@ -218,7 +222,7 @@ def make_point_in_time_model(
         key: group.sort_values("day")["day"].to_numpy(float)
         for key, group in successes.groupby("key", sort=False)
     }
-    rows = []
+    rows: list[dict] = []
     buckets: list[tuple[float, float]] = []
     for card in cards.itertuples(index=False):
         key = str(card.key)
@@ -237,12 +241,12 @@ def make_point_in_time_model(
             center = BUCKET_DAYS * k + BUCKET_DAYS / 2.0
             if center > age:
                 break
-            day = float(good[1]) + center
-            previous = times[times <= day]
+            bucket_day = float(good[1]) + center
+            previous = times[times <= bucket_day]
             gaps = np.diff(previous)
             if len(gaps) >= 2:
-                count = np.searchsorted(previous, day, side="right") - np.searchsorted(
-                    previous, day - WINDOW_DAYS, side="right"
+                count = np.searchsorted(previous, bucket_day, side="right") - np.searchsorted(
+                    previous, bucket_day - WINDOW_DAYS, side="right"
                 )
                 rate = count / WINDOW_DAYS if count >= 2 else 1.0 / float(np.mean(gaps[-2:]))
                 if np.isfinite(rate):
@@ -269,89 +273,101 @@ def make_point_in_time_model(
     return estimates, params, int((~usable).sum())
 
 
-def integrated_baseline(params: tuple[float, float], age: float, horizon: float) -> tuple[float, np.ndarray, np.ndarray]:
-    """Return base workload integral, daily ages and day-segment widths."""
+def integrated_baseline(
+    params: tuple[float, float], age: float, horizon: float
+) -> tuple[np.ndarray, np.ndarray]:
     n = int(np.ceil(horizon))
     widths = np.minimum(1.0, horizon - np.arange(n, dtype=float))
     widths = widths[widths > 0]
     ages = age + np.arange(len(widths), dtype=float)
     rates = np.array([eval_log(params, value) for value in ages])
-    return float(np.dot(widths, rates)), ages, widths
+    return rates, widths
 
 
-def reset_model_components(
-    estimates: pd.DataFrame, params: tuple[float, float], horizon: float
-) -> pd.DataFrame:
-    """Calculate Poisson rate components under a shared daily reset hazard p."""
-    rows = []
-    for row in estimates.itertuples(index=False):
-        base, ages, widths = integrated_baseline(params, float(row.established_age), horizon)
-        ratio = float(row.ratio)
-        if ratio > 1.0:
-            # Excess ratio survives d daily transitions with probability (1-p)^d.
-            days = np.arange(len(widths), dtype=float)
-            excess = (ratio - 1.0) * np.array(
-                [np.sum(widths * np.array([eval_log(params, a) for a in ages]) * (1.0))]
-            )[0] if False else 0.0
-            base_rates = np.array([eval_log(params, a) for a in ages])
-            excess_weights = (ratio - 1.0) * widths * base_rates
-            # Index 0 is the first forecast day: reset has not occurred before it.
-            rows.append({"base": base, "ratio": ratio, "weights": excess_weights, "actual": int(row.actual)})
-        else:
-            rows.append({"base": base * ratio, "ratio": ratio, "weights": np.array([], dtype=float), "actual": int(row.actual)})
-    return pd.DataFrame(rows)
+def expected_reset_prediction(
+    params: tuple[float, float],
+    age: float,
+    horizon: float,
+    ratio: float,
+    probability: float,
+    min_reset_ratio: float,
+    reset_decay: float,
+) -> float:
+    """Expected review count under eligible daily stochastic ratio decay.
+
+    A reset event transforms ratio r to 1 + (r - 1) * (1 - reset_decay).
+    It may happen after each forecast day's workload. Events stop when the
+    current ratio is <= 1 or below min_reset_ratio.
+    """
+    rates, widths = integrated_baseline(params, age, horizon)
+    if ratio <= 1.0 or reset_decay <= 0.0:
+        return float(ratio * np.dot(rates, widths))
+
+    # Distribution over number of successful decay events before each day.
+    state_prob = {0: 1.0}
+    expected_reviews = 0.0
+    for day_index, (rate, width) in enumerate(zip(rates, widths)):
+        expected_ratio = 0.0
+        for resets, mass in state_prob.items():
+            current_ratio = 1.0 + (ratio - 1.0) * ((1.0 - reset_decay) ** resets)
+            expected_ratio += mass * current_ratio
+        expected_reviews += float(width * rate * expected_ratio)
+
+        # A reset following today's workload changes subsequent days.
+        next_prob: dict[int, float] = {}
+        for resets, mass in state_prob.items():
+            current_ratio = 1.0 + (ratio - 1.0) * ((1.0 - reset_decay) ** resets)
+            eligible = current_ratio > 1.0 and current_ratio >= min_reset_ratio
+            reset_chance = probability if eligible else 0.0
+            next_prob[resets] = next_prob.get(resets, 0.0) + mass * (1.0 - reset_chance)
+            if reset_chance:
+                next_prob[resets + 1] = next_prob.get(resets + 1, 0.0) + mass * reset_chance
+        state_prob = next_prob
+    return expected_reviews
 
 
-def mle_reset_probability(components: pd.DataFrame) -> tuple[float, int, float]:
-    """MLE of shared per-day reset probability using independent Poisson totals."""
-    if components.empty or not any(len(w) for w in components["weights"]):
-        return 0.0, 0, float("nan")
+def predict_frame(
+    frame: pd.DataFrame,
+    probability: float,
+    min_reset_ratio: float,
+    reset_decay: float,
+) -> np.ndarray:
+    return np.array([
+        expected_reset_prediction(
+            (float(row.curve_intercept), float(row.curve_slope)),
+            float(row.established_age), float(row.horizon), float(row.ratio),
+            probability, min_reset_ratio, reset_decay,
+        )
+        for row in frame.itertuples(index=False)
+    ])
 
-    def log_likelihood(p: float) -> float:
-        survival = 1.0 - p
-        total = 0.0
-        for row in components.itertuples(index=False):
-            weights = row.weights
-            mean = float(row.base)
-            if len(weights):
-                mean += float(np.dot(weights, survival ** np.arange(len(weights))))
-            mean = max(mean, 1e-12)
-            y = int(row.actual)
-            total += y * np.log(mean) - mean
-        return total
 
-    fit = minimize_scalar(
+def fit_reset_probability(
+    training: pd.DataFrame,
+    min_reset_ratio: float,
+    reset_decay: float,
+) -> tuple[float, float, int]:
+    """Poisson maximum-likelihood fit of p on training windows only."""
+    if training.empty or reset_decay <= 0:
+        return 0.0, float("nan"), 0
+    eligible_n = int(((training["ratio"] > 1.0) & (training["ratio"] >= min_reset_ratio)).sum())
+    if eligible_n == 0:
+        return 0.0, float("nan"), 0
+
+    def log_likelihood(probability: float) -> float:
+        means = predict_frame(training, probability, min_reset_ratio, reset_decay)
+        actual = training["actual"].to_numpy(float)
+        means = np.maximum(means, 1e-12)
+        return float(np.sum(actual * np.log(means) - means))
+
+    fitted = minimize_scalar(
         lambda p: -log_likelihood(float(p)),
-        bounds=(0.0, 1.0),
-        method="bounded",
-        options={"xatol": 1e-10},
+        bounds=(0.0, 1.0), method="bounded", options={"xatol": 1e-8},
     )
     candidates = [(0.0, log_likelihood(0.0)), (1.0, log_likelihood(1.0)),
-                  (float(fit.x), log_likelihood(float(fit.x)))]
+                  (float(fitted.x), log_likelihood(float(fitted.x)))]
     probability, ll = max(candidates, key=lambda item: item[1])
-    n_above = int(sum(len(w) > 0 for w in components["weights"]))
-    return probability, n_above, ll
-
-
-def reset_adjusted_predictions(
-    estimates: pd.DataFrame, params: tuple[float, float], horizon: float, probability: float
-) -> np.ndarray:
-    predictions = []
-    for row in estimates.itertuples(index=False):
-        base, ages, widths = integrated_baseline(params, float(row.established_age), horizon)
-        ratio = float(row.ratio)
-        if ratio > 1.0:
-            rates = np.array([eval_log(params, age) for age in ages])
-            survival = (1.0 - probability) ** np.arange(len(widths), dtype=float)
-            mean = base + (ratio - 1.0) * float(np.dot(widths * rates, survival))
-        else:
-            mean = ratio * base
-        predictions.append(mean)
-    return np.asarray(predictions, dtype=float)
-
-
-def format_word_forms(entries: pd.DataFrame) -> dict[str, str]:
-    return word_forms(entries)
+    return probability, ll, eligible_n
 
 
 def evaluate_window(start: Backup, end: Backup) -> dict | None:
@@ -391,7 +407,9 @@ def evaluate_window(start: Backup, end: Backup) -> dict | None:
     ]
     actual = actual_window.groupby("key").size()
     estimates["actual"] = estimates["key"].map(actual).fillna(0).astype(int)
-    estimates["predicted_curve"] = reset_adjusted_predictions(estimates, params, horizon, 0.0)
+    estimates["predicted_curve"] = predict_frame(estimates.assign(
+        curve_intercept=params[0], curve_slope=params[1], horizon=horizon
+    ), 0.0, 1.0, 0.0)
     prior = start_reviews.loc[
         (start_reviews["day"] > start_day - WINDOW_DAYS)
         & (start_reviews["day"] <= start_day)
@@ -399,13 +417,12 @@ def evaluate_window(start: Backup, end: Backup) -> dict | None:
     estimates["predicted_recent_rate"] = estimates["key"].map(prior).fillna(0) * horizon / WINDOW_DAYS
     print(f"  Analyzable observable cards: {len(estimates)}; neutral ratio cards: {neutral_count}")
     print(f"  Actual reviews: {int(estimates['actual'].sum())}; zero-review cards: {int((estimates['actual'] == 0).sum())}")
-
-    for name, col in [("Age-curve ratio model (p=0)", "predicted_curve"),
-                      ("Prior 30-day rate baseline", "predicted_recent_rate")]:
+    for label, col in [("Age-curve ratio model (p=0)", "predicted_curve"),
+                       ("Prior 30-day rate baseline", "predicted_recent_rate")]:
         pred, obs = estimates[col].to_numpy(float), estimates["actual"].to_numpy(float)
         bias = pred.sum() - obs.sum()
         pct = 100.0 * bias / obs.sum() if obs.sum() else float("nan")
-        print(f"  {name}: predicted={pred.sum():.1f}, actual={obs.sum():.0f}, bias={bias:+.1f} ({pct:+.1f}%), MAE/card={np.mean(np.abs(pred-obs)):.3f}, RMSE/card={np.sqrt(np.mean((pred-obs)**2)):.3f}")
+        print(f"  {label}: predicted={pred.sum():.1f}, actual={obs.sum():.0f}, bias={bias:+.1f} ({pct:+.1f}%), MAE/card={np.mean(np.abs(pred-obs)):.3f}, RMSE/card={np.sqrt(np.mean((pred-obs)**2)):.3f}")
 
     estimates["age_group"] = pd.cut(
         estimates["established_age"], [14, 30, 60, 90, 120, np.inf],
@@ -417,31 +434,35 @@ def evaluate_window(start: Backup, end: Backup) -> dict | None:
             error = group["predicted_curve"] - group["actual"]
             print(f"    {str(label):>8}: n={len(group):4d}, pred={group['predicted_curve'].sum():8.1f}, actual={group['actual'].sum():6d}, MAE/card={error.abs().mean():.3f}, zero={int((group['actual']==0).sum())}")
 
-    words = format_word_forms(start_data.entries)
-    estimates["word"] = estimates["key"].map(words).fillna(estimates["key"].map(lambda k: f"key={k}"))
+    words = word_forms(start_data.entries)
+    estimates["word"] = estimates["key"].map(words).fillna(estimates["key"].map(lambda key: f"key={key}"))
     estimates["window"] = f"{start.timestamp:%Y-%m-%d}..{end.timestamp:%Y-%m-%d}"
-    estimates["base_day"] = start_day
     estimates["horizon"] = horizon
     estimates["curve_intercept"] = params[0]
     estimates["curve_slope"] = params[1]
-    return {
-        "start": start.timestamp, "end": end.timestamp, "days": horizon,
-        "cohort": len(start_keys), "censored": len(disappeared),
-        "observable_analyzed": len(estimates), "estimates": estimates,
-    }
+    return {"start": start.timestamp, "end": end.timestamp, "days": horizon,
+            "cohort": len(start_keys), "censored": len(disappeared),
+            "observable_analyzed": len(estimates), "estimates": estimates}
 
 
 def print_card_diagnostics(frame: pd.DataFrame, prediction_col: str, heading: str) -> None:
-    residual = frame[prediction_col] - frame["actual"]
-    detail = frame.assign(error=residual)
-    over = detail.sort_values("error", ascending=False).head(TOP_CARD_COUNT)
-    under = detail.sort_values("error", ascending=True).head(TOP_CARD_COUNT)
-    print(f"  {heading} — largest overpredictions:")
-    for row in over.itertuples(index=False):
-        print(f"    {row.word}: predicted={getattr(row, prediction_col):.2f}, actual={row.actual}, error={row.error:+.2f}, ratio={row.ratio:.2f}, age={row.established_age:.1f}d")
-    print(f"  {heading} — largest underpredictions:")
-    for row in under.itertuples(index=False):
-        print(f"    {row.word}: predicted={getattr(row, prediction_col):.2f}, actual={row.actual}, error={row.error:+.2f}, ratio={row.ratio:.2f}, age={row.established_age:.1f}d")
+    detail = frame.assign(error=frame[prediction_col] - frame["actual"])
+    for label, group in [
+        ("largest overpredictions", detail.sort_values("error", ascending=False).head(TOP_CARD_COUNT)),
+        ("largest underpredictions", detail.sort_values("error", ascending=True).head(TOP_CARD_COUNT)),
+    ]:
+        print(f"  {heading} — {label}:")
+        for row in group.itertuples(index=False):
+            print(f"    {row.word}: predicted={getattr(row, prediction_col):.2f}, actual={row.actual}, error={row.error:+.2f}, ratio={row.ratio:.2f}, age={row.established_age:.1f}d")
+
+
+def print_metrics(label: str, predictions: np.ndarray, actual: np.ndarray) -> dict:
+    bias = float(predictions.sum() - actual.sum())
+    mae = float(np.mean(np.abs(predictions - actual)))
+    rmse = float(np.sqrt(np.mean((predictions - actual) ** 2)))
+    pct = 100.0 * bias / actual.sum() if actual.sum() else float("nan")
+    print(f"  {label}: predicted={predictions.sum():.1f}, actual={actual.sum():.0f}, bias={bias:+.1f} ({pct:+.1f}%), MAE/card={mae:.3f}, RMSE/card={rmse:.3f}")
+    return {"predicted": float(predictions.sum()), "bias": bias, "mae": mae, "rmse": rmse}
 
 
 def print_manifest(backups: Iterable[Backup]) -> None:
@@ -455,9 +476,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backup-dir", type=Path, default=BACKUP_DIR)
     parser.add_argument("--list-only", action="store_true")
+    parser.add_argument(
+        "--min-reset-ratio", type=float, default=DEFAULT_MIN_RESET_RATIO,
+        help="ratio must be >= this threshold and >1 to be reset-eligible (default: 1.0)",
+    )
+    parser.add_argument(
+        "--reset-decay", type=float, default=DEFAULT_RESET_DECAY,
+        help="fraction of remaining ratio excess removed per reset event, 0..1 (default: 0.5)",
+    )
     args = parser.parse_args()
+    if args.min_reset_ratio < 1.0:
+        parser.error("--min-reset-ratio must be at least 1.0")
+    if not 0.0 <= args.reset_decay <= 1.0:
+        parser.error("--reset-decay must be between 0 and 1 inclusive")
     if not args.backup_dir.is_dir():
         raise SystemExit(f"Backup directory does not exist: {args.backup_dir}")
+
     backups = discover_backups(args.backup_dir, START_AT)
     if not backups:
         raise SystemExit(f"No recognized backups at or after {START_AT:%Y-%m-%d %H:%M}")
@@ -469,6 +503,11 @@ def main() -> None:
         print(f"  {start.timestamp:%Y-%m-%d %H:%M} -> {end.timestamp:%Y-%m-%d %H:%M} ({days:.2f} days)")
     if args.list_only:
         return
+
+    print("\nRatio-decay configuration:")
+    print(f"  Minimum eligible current ratio: {args.min_reset_ratio:g} (must also be > 1)")
+    print(f"  Fraction of remaining ratio excess removed per event: {args.reset_decay:g}")
+
     records = []
     for start, end in windows:
         try:
@@ -482,70 +521,63 @@ def main() -> None:
         print("No valid experiments to score.")
         return
 
-    combined = pd.concat([r["estimates"] for r in records], ignore_index=True)
-    components_rows = []
-    for row in combined.itertuples(index=False):
-        params = (float(row.curve_intercept), float(row.curve_slope))
-        base, ages, widths = integrated_baseline(params, float(row.established_age), float(row.horizon))
-        rates = np.array([eval_log(params, age) for age in ages])
-        ratio = float(row.ratio)
-        if ratio > 1.0:
-            weights = (ratio - 1.0) * widths * rates
-            base_component = base
-        else:
-            weights = np.array([], dtype=float)
-            base_component = ratio * base
-        components_rows.append({"base": base_component, "weights": weights, "actual": int(row.actual)})
-    probability, n_above, ll = mle_reset_probability(pd.DataFrame(components_rows))
-    print("\nShared daily ratio-reset model:")
-    print(f"  Estimated daily reset probability p: {probability:.6f}")
-    print(f"  Cards with ratio > 1 included across windows: {n_above}")
-    print(f"  Poisson log-likelihood at MLE: {ll:.3f}")
-    if probability > 0:
-        print(f"  Implied median time to reset: {np.log(0.5) / np.log1p(-probability):.1f} days")
-    else:
-        print("  Implied median time to reset: infinite (MLE at p=0)")
+    combined = pd.concat([record["estimates"] for record in records], ignore_index=True)
+    window_names = combined["window"].drop_duplicates().tolist()
+    if len(window_names) < 2:
+        print("\nLeave-one-window-out validation needs at least two valid windows; skipped.")
+        return
 
-    combined["predicted_reset"] = reset_adjusted_predictions(
-        combined,
-        # Fit parameters vary by experiment; evaluate per group to preserve point-in-time models.
-        (0.0, 0.0), 0.0, probability,
-    ) if False else np.nan
-    for label, group in combined.groupby("window", sort=False):
-        idx = group.index
-        params = (float(group["curve_intercept"].iloc[0]), float(group["curve_slope"].iloc[0]))
-        combined.loc[idx, "predicted_reset"] = reset_adjusted_predictions(
-            group, params, float(group["horizon"].iloc[0]), probability
+    print("\nLeave-one-window-out validation:")
+    print("For each fold, p is fitted by Poisson maximum likelihood on all other windows only.")
+    fold_rows = []
+    for holdout in window_names:
+        train = combined.loc[combined["window"] != holdout]
+        test = combined.loc[combined["window"] == holdout].copy()
+        probability, log_likelihood, eligible_training = fit_reset_probability(
+            train, args.min_reset_ratio, args.reset_decay
         )
+        reset_prediction = predict_frame(
+            test, probability, args.min_reset_ratio, args.reset_decay
+        )
+        actual = test["actual"].to_numpy(float)
+        print(f"\n  Held-out window: {holdout}")
+        print(f"  Training records: {len(train)}; reset-eligible training card-windows: {eligible_training}")
+        print(f"  Training MLE daily probability p: {probability:.6f}; training log-likelihood: {log_likelihood:.3f}")
+        p0 = print_metrics("Fixed-ratio p=0", test["predicted_curve"].to_numpy(float), actual)
+        reset = print_metrics("LOO reset-adjusted", reset_prediction, actual)
+        baseline = print_metrics("Prior 30-day baseline", test["predicted_recent_rate"].to_numpy(float), actual)
+        test["predicted_loo_reset"] = reset_prediction
+        print_card_diagnostics(test, "predicted_curve", "Fixed-ratio p=0")
+        print_card_diagnostics(test, "predicted_loo_reset", "LOO reset-adjusted")
+        fold_rows.append({
+            "window": holdout, "p_train": probability,
+            "actual": float(actual.sum()),
+            "p0_pred": p0["predicted"], "p0_bias": p0["bias"], "p0_mae": p0["mae"],
+            "loo_pred": reset["predicted"], "loo_bias": reset["bias"], "loo_mae": reset["mae"],
+            "base_pred": baseline["predicted"], "base_bias": baseline["bias"], "base_mae": baseline["mae"],
+        })
 
-    print("\nPer-window comparison after shared p MLE:")
-    summary_rows = []
-    for label, group in combined.groupby("window", sort=False):
-        pred0 = group["predicted_curve"].to_numpy(float)
-        predp = group["predicted_reset"].to_numpy(float)
-        actual = group["actual"].to_numpy(float)
-        pred_base = group["predicted_recent_rate"].to_numpy(float)
-        def metric(pred: np.ndarray) -> tuple[float, float, float]:
-            return float(pred.sum()), float(pred.sum() - actual.sum()), float(np.mean(np.abs(pred - actual)))
-        p0, b0, m0 = metric(pred0)
-        pp, bp, mp = metric(predp)
-        pb, bb, mb = metric(pred_base)
-        print(f"  {label}: actual={actual.sum():.0f}; p=0 pred={p0:.1f}, bias={b0:+.1f}, MAE/card={m0:.3f}; reset pred={pp:.1f}, bias={bp:+.1f}, MAE/card={mp:.3f}; baseline pred={pb:.1f}, bias={bb:+.1f}, MAE/card={mb:.3f}")
-        summary_rows.append({"window": label, "actual": actual.sum(), "p0_pred": p0, "p0_bias": b0, "p0_mae": m0, "reset_pred": pp, "reset_bias": bp, "reset_mae": mp, "baseline_pred": pb, "baseline_bias": bb, "baseline_mae": mb})
-        print_card_diagnostics(group, "predicted_curve", "p=0")
-        print_card_diagnostics(group, "predicted_reset", "reset-adjusted")
+    print("\nLOO summary:")
+    summary = pd.DataFrame(fold_rows)
+    print(summary.to_string(index=False, float_format=lambda value: f"{value:.3f}"))
+    print("\nPooled held-out performance (concatenated window/card predictions):")
+    for label, col in [("Fixed-ratio p=0", "p0"), ("LOO reset-adjusted", "loo"), ("Prior 30-day baseline", "base")]:
+        actual_total = float(summary["actual"].sum())
+        pred_total = float(summary[f"{col}_pred"].sum())
+        bias = float(summary[f"{col}_bias"].sum())
+        # Pooled MAE is weighted by the number of card observations, recovered below.
+        print(f"  {label}: predicted={pred_total:.1f}, actual={actual_total:.0f}, bias={bias:+.1f} ({100*bias/actual_total:+.1f}%)")
+    print("  Fold-average MAE/card:")
+    print(f"    p=0: {summary['p0_mae'].mean():.3f}; LOO reset: {summary['loo_mae'].mean():.3f}; baseline: {summary['base_mae'].mean():.3f}")
 
-    summary = pd.DataFrame(summary_rows)
-    if len(summary):
-        print("\nSummary table:")
-        print(summary.to_string(index=False, float_format=lambda x: f"{x:.2f}"))
     print(
-        "\nReset-model assumption: a card whose ratio exceeds 1 has a shared, "
-        "independent daily probability p of permanently reverting to ratio 1; "
-        "ratios at or below 1 remain unchanged. The fitted p is pooled over "
-        "these experiment windows, so the adjusted results are in-sample. "
-        "Interpret cautiously: the reset event is a phenomenological model, "
-        "not evidence that individual card ratios literally change that way."
+        "\nModel semantics: after each forecast day's workload, an eligible ratio "
+        "has probability p of an event. The event multiplies its excess above 1 "
+        "by (1 - reset_decay); an event is no longer possible after the ratio "
+        "falls below --min-reset-ratio. Expected predictions integrate over this "
+        "daily state process. Each held-out prediction uses p fitted without that "
+        "window. These are still few, possibly overlapping-in-time segments and "
+        "the Poisson likelihood is an approximation to the mixed count process."
     )
 
 
