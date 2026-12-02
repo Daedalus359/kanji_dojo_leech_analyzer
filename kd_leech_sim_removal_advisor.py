@@ -42,6 +42,11 @@ MAX_ALLOWABLE_REVIEWS = [10, 25, 50, 100, 200]
 # Set to None to skip creating the optional workload-by-day plot.
 WORKLOAD_PLOT_PATH = "kd_leech_sim_workload.png"
 
+BACKTEST_HORIZON_DAYS = 30
+# Cutoff is this many days before now. With a 30-day horizon these windows
+# are contiguous and non-overlapping.
+BACKTEST_CUTOFFS_DAYS_AGO = [30, 60, 90, 120]
+
 
 # ----- time helpers -----
 
@@ -420,73 +425,228 @@ def _time_maps(
     }
     return all_times, success_times
 
+def filter_cards_due_too_far_in_past(
+    active_cards: pd.DataFrame,
+    all_review_history: pd.DataFrame,
+) -> tuple[pd.DataFrame, float, int]:
+    """
+    Exclude cards whose scheduled due date is at least seven days before
+    the latest review recorded for any card.
+    """
+    if all_review_history.empty:
+        raise ValueError(
+            "Cannot filter stale cards: review history contains no reviews."
+        )
+
+    latest_review_day = float(
+        to_days(all_review_history["timestamp"]).max()
+    )
+    due_days = (
+        to_days(active_cards["last_review"])
+        + active_cards["interval"].dt.total_seconds() / 86400.0
+    )
+    stale = due_days <= latest_review_day - 7.0
+
+    return active_cards.loc[~stale].copy(), latest_review_day, int(stale.sum())
 
 def run_backtest(history: pd.DataFrame, active_keys: list, now: float) -> None:
     horizon = BACKTEST_HORIZON_DAYS
-    cutoff = now - horizon
-    end = cutoff + horizon
+    all_cutoff_results = []
 
-    past = history.loc[history["_day"] <= cutoff].copy()
-    all_times, success_times = _time_maps(past)
+    for days_ago in BACKTEST_CUTOFFS_DAYS_AGO:
+        cutoff = now - float(days_ago)
+        end = cutoff + horizon
+        past = history.loc[history["_day"] <= cutoff].copy()
+        all_times, success_times = _time_maps(past)
 
-    historical_cards, buckets = analyze_cards(
-        keys=active_keys,
-        all_times=all_times,
-        succ_times=success_times,
-        intervals={},  # Historical scheduled intervals are not stored.
-        now=cutoff,
-    )
-    eligible = historical_cards.loc[historical_cards["analyzed"]].copy()
-
-    print(f"\nRetrospective backtest ({horizon} days):")
-    if eligible.empty:
-        print("  Skipped: no eligible cards at the historical cutoff.")
-        return
-
-    try:
-        _, median_params, _ = summarize_age_buckets(buckets)
-    except ValueError as exc:
-        print(f"  Skipped: insufficient historical bucket data ({exc})")
-        return
-
-    eligible["ratio"] = 1.0
-    for idx, row in eligible.iterrows():
-        median = curve_value(
-            median_params,
-            float(row["established_age"]),
+        historical_cards, buckets = analyze_cards(
+            keys=active_keys,
+            all_times=all_times,
+            succ_times=success_times,
+            intervals={},  # Historical scheduled intervals are not stored.
+            now=cutoff,
         )
-        workload = float(row["workload_now"])
-        if np.isfinite(workload) and median > 0:
-            eligible.at[idx, "ratio"] = workload / median
+        eligible = historical_cards.loc[historical_cards["analyzed"]].copy()
 
-    predicted = 0.0
-    for row in eligible.itertuples(index=False):
-        ratio = float(row.ratio)
-        age = float(row.established_age)
-        predicted += sum(
-            ratio * curve_value(median_params, age + day)
-            for day in range(horizon)
+        print(f"\nBacktest cutoff {days_ago} days ago, horizon {horizon} days:")
+        if eligible.empty:
+            print("  Skipped: no eligible cards at this historical cutoff.")
+            continue
+
+        try:
+            _, median_params, _ = summarize_age_buckets(buckets)
+        except (ValueError, np.linalg.LinAlgError) as exc:
+            print(f"  Skipped: insufficient historical bucket data ({exc})")
+            continue
+
+        # Estimate each eligible card's workload ratio using only data available
+        # on or before the cutoff.
+        eligible["median_at_cutoff"] = eligible["established_age"].map(
+            lambda age: curve_value(median_params, float(age))
+        )
+        eligible["ratio"] = 1.0
+        usable_workload = (
+            eligible["workload_now"].notna()
+            & eligible["median_at_cutoff"].gt(0)
+        )
+        eligible.loc[usable_workload, "ratio"] = (
+            eligible.loc[usable_workload, "workload_now"]
+            / eligible.loc[usable_workload, "median_at_cutoff"]
         )
 
-    eligible_keys = set(eligible["key"])
-    actual = int(
-        history.loc[
-            (history["_day"] > cutoff)
-            & (history["_day"] <= end)
-            & history["key"].isin(eligible_keys)
-        ].shape[0]
-    )
+        # Forecast each card's reviews over the horizon using its fixed
+        # workload-to-median ratio and increasing established age.
+        predicted_by_card = []
+        for row in eligible.itertuples(index=False):
+            age = float(row.established_age)
+            ratio = float(row.ratio)
+            predicted = sum(
+                ratio * curve_value(median_params, age + day)
+                for day in range(horizon)
+            )
+            predicted_by_card.append(predicted)
+        eligible["predicted_reviews"] = predicted_by_card
 
-    error = predicted - actual
-    percent_error = 100.0 * error / actual if actual else np.nan
-    print(f"  Eligible current cards represented: {len(eligible)}")
-    print(f"  Predicted reviews: {predicted:.1f}")
-    print(f"  Actual reviews:    {actual}")
-    print(f"  Prediction error:  {error:+.1f} ({percent_error:+.1f}%)")
-    print(
-        "  Caveat: this conditions on cards still present now and does not "
-        "include cards introduced during the backtest window."
-    )
+        # Actual reviews for the same cohort during the forecast period.
+        actual_window = history.loc[
+            (history["_day"] > cutoff) & (history["_day"] <= end)
+        ]
+        actual_by_key = actual_window.groupby("key").size()
+        eligible["actual_reviews"] = (
+            eligible["key"].map(actual_by_key).fillna(0).astype(int)
+        )
+        eligible["error"] = (
+            eligible["predicted_reviews"] - eligible["actual_reviews"]
+        )
+
+        predicted_total = float(eligible["predicted_reviews"].sum())
+        actual_total = int(eligible["actual_reviews"].sum())
+        error_total = predicted_total - actual_total
+        pct_error = (
+            100.0 * error_total / actual_total
+            if actual_total > 0
+            else np.nan
+        )
+
+        print(f"  Eligible current cards represented: {len(eligible)}")
+        print(f"  Cards with usable current workload: {int(usable_workload.sum())}")
+        print(
+            f"  Cards using neutral ratio 1.0: "
+            f"{int((~usable_workload).sum())}"
+        )
+        print(f"  Predicted reviews: {predicted_total:.1f}")
+        print(f"  Actual reviews:    {actual_total}")
+        print(f"  Prediction error:  {error_total:+.1f} ({pct_error:+.1f}%)")
+
+        # Age-stratified error helps reveal whether the fitted age curve is
+        # systematically miscalibrated for younger or older established cards.
+        age_bins = [14, 30, 60, 90, 120, np.inf]
+        age_labels = ["14–29d", "30–59d", "60–89d", "90–119d", "120d+"]
+        eligible["age_group"] = pd.cut(
+            eligible["established_age"],
+            bins=age_bins,
+            labels=age_labels,
+            right=False,
+        )
+
+        def print_group_diagnostics(
+            frame: pd.DataFrame,
+            group_col: str,
+            heading: str,
+        ) -> None:
+            print(f"  {heading}:")
+            grouped = frame.groupby(group_col, observed=False)
+            printed = False
+            for label, group in grouped:
+                if group.empty:
+                    continue
+                printed = True
+                predicted = float(group["predicted_reviews"].sum())
+                actual = int(group["actual_reviews"].sum())
+                error = predicted - actual
+                pct = 100.0 * error / actual if actual else np.nan
+                print(
+                    f"    {str(label):>10}: cards={len(group):4d}, "
+                    f"predicted={predicted:8.1f}, actual={actual:6d}, "
+                    f"error={error:+8.1f} ({pct:+.1f}%)"
+                )
+            if not printed:
+                print("    No groups to report.")
+
+        print_group_diagnostics(
+            eligible,
+            "age_group",
+            "By established age at cutoff",
+        )
+
+        # Group by current estimated workload. This can expose whether the
+        # fixed card-specific ratio particularly overpredicts high-rate cards.
+        eligible["workload_group"] = "unavailable"
+        valid_workload = eligible["workload_now"].notna()
+        if valid_workload.any():
+            ranks = eligible.loc[valid_workload, "workload_now"].rank(
+                method="first"
+            )
+            eligible.loc[valid_workload, "workload_group"] = pd.qcut(
+                ranks,
+                q=min(4, int(valid_workload.sum())),
+                labels=False,
+                duplicates="drop",
+            ).map(lambda value: f"Q{int(value) + 1}")
+        print_group_diagnostics(
+            eligible,
+            "workload_group",
+            "By current workload estimate",
+        )
+
+        # Card-level diagnostics show whether error is widespread or dominated
+        # by a small number of cards.
+        overpredicted = eligible.sort_values("error", ascending=False).head(5)
+        underpredicted = eligible.sort_values("error", ascending=True).head(5)
+
+        def print_top_cards(frame: pd.DataFrame, heading: str) -> None:
+            print(f"  {heading}:")
+            if frame.empty:
+                print("    None")
+                return
+            for row in frame.itertuples(index=False):
+                print(
+                    f"    key={row.key!r}, age={row.established_age:.1f}d, "
+                    f"workload={row.workload_now!r}, "
+                    f"predicted={row.predicted_reviews:.1f}, "
+                    f"actual={row.actual_reviews}, error={row.error:+.1f}"
+                )
+
+        print_top_cards(overpredicted, "Largest card-level overpredictions")
+        print_top_cards(underpredicted, "Largest card-level underpredictions")
+
+        all_cutoff_results.append(
+            {
+                "cutoff_days_ago": days_ago,
+                "eligible_cards": len(eligible),
+                "predicted_reviews": predicted_total,
+                "actual_reviews": actual_total,
+                "error": error_total,
+                "error_percent": pct_error,
+            }
+        )
+
+    if all_cutoff_results:
+        print("\nBacktest summary across cutoffs:")
+        summary = pd.DataFrame(all_cutoff_results)
+        print(
+            summary.to_string(
+                index=False,
+                float_format=lambda value: f"{value:.1f}",
+            )
+        )
+        print(
+            "\nCaveat: each backtest conditions on cards still active now, "
+            "excludes cards introduced after its cutoff, and cannot recover "
+            "historical scheduled intervals. The windows are non-overlapping "
+            "only when cutoff spacing is at least the horizon."
+        )
+
 
 def run_bootstrap(
     cards: pd.DataFrame,
@@ -629,14 +789,45 @@ def main() -> None:
         return
 
     now = (pd.Timestamp.now(tz="UTC") - EPOCH).total_seconds() / 86400.0
+
+    # Keep the full history for the global latest-review reference, then use
+    # vocab-writing history for this analysis and its backtests.
+    all_history = data.user_db.review_history_table
     active = data.user_db.fsrs_card_table
     active = active.loc[active["practice_type"] == PRACTICE].copy()
+
     if active.empty:
         print("No vocab-writing cards were found.")
         return
 
-    history = data.user_db.review_history_table
-    history = history.loc[history["practice_type"] == PRACTICE].copy()
+    active_before_filter = len(active)
+    active, latest_review_day, stale_count = filter_cards_due_too_far_in_past(
+        active,
+        all_history,
+    )
+    reference_time = pd.to_datetime(
+        latest_review_day * 86400.0,
+        unit="s",
+        utc=True,
+    ).tz_convert(active["last_review"].dt.tz)
+
+    print(
+        f"Filtered out {stale_count} vocab-writing cards whose scheduled due "
+        f"date was at least 7 days before the latest review of any card "
+        f"({reference_time})."
+    )
+    print(
+        f"Vocab-writing cards remaining: {len(active)} "
+        f"(before filter: {active_before_filter})"
+    )
+
+    if active.empty:
+        print("No vocab-writing cards remain after stale-card filtering.")
+        return
+
+    history = all_history.loc[
+        all_history["practice_type"] == PRACTICE
+    ].copy()
     history["_day"] = to_days(history["timestamp"])
     history = history.sort_values(["key", "_day"])
 
