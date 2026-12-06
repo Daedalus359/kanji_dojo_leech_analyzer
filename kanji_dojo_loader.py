@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Read-only loader for Kanji Dojo SQLite databases (WSL2)."""
+
+#kanji_dojo_loader.py
+
 from __future__ import annotations
 
 import logging
@@ -7,6 +10,11 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
 from contextlib import closing
 from dataclasses import dataclass, fields
 from datetime import datetime
@@ -17,15 +25,10 @@ from typing import Callable, TypeVar
 import pandas as pd
 from tzlocal import get_localzone
 
+from kanji_dojo_config import KANJI_DOJO_DIR, USER_DB, KANJI_DB, BACKUP_DIR #paths
+
 log = logging.getLogger("kanji_dojo")
 
-
-KANJI_DOJO_DIR = Path("/mnt/c/Users/kevin/AppData/Local/Kanji Dojo Source")
-USER_DB = KANJI_DOJO_DIR / "user_data.sqlite"
-KANJI_DB = KANJI_DOJO_DIR / "kanji_data.sqlite"
-BACKUP_DIR = Path(
-    "/mnt/c/Users/kevin/Proton Drive/kbradner/My files/Data Backups/Kanji_Dojo"
-)
 TIME_FMT = "%Y/%m/%d %H:%M"
 TABLE_SUFFIX = "_table"
 EXPECTED_USER_SCHEMA_VERSION = 12
@@ -59,8 +62,6 @@ class KanjiDojoData:
     kanji_db_mtime: datetime
     latest_backup: datetime | None
 
-# https://github.com/Daedalus359/Kanji-Dojo/blob/65cd3201b322d805cd4591756fabd4b89024d989/core/src/commonMain/sqldelight_user_data/ua/syt0r/kanji/core/user_data/db/UserData.sq#L7
-
 @dataclass
 class KDUserData:
     """
@@ -69,24 +70,134 @@ class KDUserData:
     PracticeType category; grade is a Grade category (ordered).
     """
     fsrs_card_table: pd.DataFrame          # PK (key, practice_type)
+    """
+    key                                        object # text in SQLite
+    practice_type                            category # integer in SQLite
+    status                                      int64
+    stability                                 float64
+    difficulty                                float64
+    lapses                                      int64
+    repeats                                     int64
+    last_review      datetime64[ns, America/New_York]
+    interval                          timedelta64[ns]
+    """
+
     letter_deck_table: pd.DataFrame        # sorted by position, descending
+    """
+    id           int64 # integer in SQLite
+    name        object
+    position     int64
+    """
+
     letter_deck_entry_table: pd.DataFrame  # PK (character, deck_id)
+    """
+    character    object
+    deck_id       int64
+    """
+
     review_history_table: pd.DataFrame     # PK (key, practice_type, timestamp)
+    """
+    key                                        object
+    practice_type                            category
+    timestamp        datetime64[ns, America/New_York]
+    duration                          timedelta64[ns]
+    grade                                    category
+    mistakes                                    int64
+    deck_id                                     int64
+    """
+
     text_analysis_table: pd.DataFrame      # unused by the owner
+    """
+    id                                             object
+    text                                           object
+    timestamp            datetime64[ns, America/New_York]
+    translation                                    object
+    annotatedTextJson                              object
+    """
+
     vocab_deck_table: pd.DataFrame         # sorted by position, descending
+    """
+    id           int64
+    title       object
+    position     int64
+    """
+
     vocab_deck_entry_table: pd.DataFrame   # PK id
+    """
+    id                        int64
+    deck_id                   int64
+    kanji_reading    string[python]
+    kana_reading     string[python]
+    meaning          string[python]
+    word_id                   Int64
+    """
+
+# fsrs_card.key and review_history.key: 
+#   for practice_type 0 (CHARACTER_WRITING), the key is the character itself, including kana and 々.
+#   For 12 (VOCAB_WRITING), the key is the vocab_deck_entry.id as text.
+# letter_deck_entry: PK (character, deck_id). deck_id references letter_deck with ON DELETE CASCADE. character has no foreign key.
+# Character data: all characters are NFC-normalized single code points.
+
+
+"""
+>>> table = kd_data.kanji_db.radical_table
+>>> table.dtypes
+"""
 
 # starting point:
 # https://github.com/Daedalus359/Kanji-Dojo/blob/65cd3201b322d805cd4591756fabd4b89024d989/core/src/commonMain/sqldelight_app_data/ua/syt0r/kanji/core/app_data/db/Letters.sq
 @dataclass
 class KDKanjiData:
     character_stroke_table: pd.DataFrame
+    """
+    character        object
+    stroke_number     int64
+    stroke_path      object
+    """
+
     kanji_classification_table: pd.DataFrame
+    """
+    kanji    object
+    class    object #e.g. n4, n2 (JLPT levels), w57 (??), etc.
+    """
+
     kanji_data_table: pd.DataFrame
+    """
+    kanji             object
+    frequency        float64
+    variantFamily     object
+    """
+
     kanji_meaning_table: pd.DataFrame
+    """
+    kanji       object
+    meaning     object
+    priority     int64
+    """
+
     kanji_radical_table: pd.DataFrame
+    """
+    kanji            object
+    radical          object
+    start_stroke      int64
+    strokes_count     int64
+    """
+
     kanji_reading_table: pd.DataFrame
+    """
+    kanji           object
+    reading_type    object
+    reading         object
+    """
+
     letter_vocab_example_table: pd.DataFrame
+    """
+    letter      object
+    vocab_id     int64
+    kanji       object
+    kana        object
+    """
+
     radical_table: pd.DataFrame
     sentence_table: pd.DataFrame
     vocab_deck_card_table: pd.DataFrame
